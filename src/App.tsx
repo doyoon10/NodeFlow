@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Canvas } from './components/Canvas';
 import { Sidebar } from './components/Sidebar';
 import { TitleBar } from './components/TitleBar';
@@ -7,6 +7,8 @@ import { AddNodeButton } from './components/AddNodeButton';
 import { IconChain } from './components/icons';
 import { useSettingsStore } from './store/settingsStore';
 import { useRoadmapStore } from './store/roadmapStore';
+import { useViewportStore } from './store/viewportStore';
+import type { SizeLevel } from './types/roadmap';
 import './App.css';
 
 function App() {
@@ -14,6 +16,22 @@ function App() {
   const connectMode = useSettingsStore((s) => s.connectMode);
   const setConnectMode = useSettingsStore((s) => s.setConnectMode);
   const addNode = useRoadmapStore((s) => s.addNode);
+  const canvasAreaRef = useRef<HTMLDivElement>(null);
+
+  // 새 노드는 트리 구조상 위치가 아니라 "지금 보고 있는 화면 중앙"에 생기게 한다 —
+  // .canvas-area는 Canvas의 svg를 꽉 채우는 컨테이너라 같은 사각형을 그대로 쓸 수 있다.
+  function handleAddNode(sizeLevel: SizeLevel) {
+    const rect = canvasAreaRef.current?.getBoundingClientRect();
+    if (!rect) {
+      addNode(sizeLevel);
+      return;
+    }
+    const { zoom, panX, panY } = useViewportStore.getState();
+    addNode(sizeLevel, {
+      x: (rect.width / 2 - panX) / zoom,
+      y: (rect.height / 2 - panY) / zoom,
+    });
+  }
 
   return (
     <div id="app-shell">
@@ -23,11 +41,11 @@ function App() {
       />
       <div className="app-body">
         <Sidebar panelOpen={sidebarOpen} />
-        <div className="canvas-area">
+        <div className="canvas-area" ref={canvasAreaRef}>
           <Canvas />
           <CanvasToolbar />
           <div className="bottom-toolbar">
-            <AddNodeButton onAdd={addNode} />
+            <AddNodeButton onAdd={handleAddNode} />
             <button
               type="button"
               className={

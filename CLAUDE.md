@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Ripple (package name `nodeflow`) is a dark-themed, node-based roadmap/mindmap editor. Nodes are drawn as circles on an SVG canvas, nested in a parent-child hierarchy where a parent visually "absorbs" its children (collapse/expand plays a merge/absorb animation rather than a simple show/hide).
+Ripple (package name `Ripple`) is a dark-themed, node-based roadmap/mindmap editor. Nodes are drawn as circles on an SVG canvas, nested in a parent-child hierarchy where a parent visually "absorbs" its children (collapse/expand plays a merge/absorb animation rather than a simple show/hide).
 
 ## Commands
 

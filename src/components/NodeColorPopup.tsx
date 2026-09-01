@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { ColorLevel, RoadmapNode } from '../types/roadmap';
 
-interface NodeEditPanelProps {
+interface NodeColorPopupProps {
   x: number;
   y: number;
   node: RoadmapNode;
@@ -11,26 +11,34 @@ interface NodeEditPanelProps {
   onClose: () => void;
 }
 
-export function NodeEditPanel({
+/** 우클릭 메뉴의 "색상"으로 여는 작은 팝업 — 채우기 색상 + 색 진하기(1~5, 숫자 입력)만. */
+export function NodeColorPopup({
   x,
   y,
   node,
   onChange,
   onClose,
-}: NodeEditPanelProps) {
-  const panelRef = useRef<HTMLDivElement>(null);
+}: NodeColorPopupProps) {
+  const popupRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     function handlePointerDown(e: PointerEvent) {
-      if (panelRef.current && !panelRef.current.contains(e.target as Node))
+      if (popupRef.current && !popupRef.current.contains(e.target as Node))
         onClose();
     }
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [onClose]);
 
+  function commitColorLevel(raw: string) {
+    const parsed = Math.round(Number(raw));
+    if (!Number.isFinite(parsed)) return;
+    const clamped = Math.min(5, Math.max(1, parsed)) as ColorLevel;
+    onChange({ colorLevel: clamped });
+  }
+
   return (
-    <div ref={panelRef} className="node-edit-panel" style={{ left: x, top: y }}>
+    <div ref={popupRef} className="node-color-popup" style={{ left: x, top: y }}>
       <div className="settings-row">
         <span className="settings-label">채우기</span>
         <input
@@ -44,16 +52,14 @@ export function NodeEditPanel({
       <div className="settings-row">
         <span className="settings-label">색 진하기</span>
         <input
-          type="range"
+          type="number"
+          className="node-color-level-input"
           min={1}
           max={5}
           step={1}
           value={node.colorLevel}
-          onChange={(e) =>
-            onChange({ colorLevel: Number(e.target.value) as ColorLevel })
-          }
+          onChange={(e) => commitColorLevel(e.target.value)}
         />
-        <span className="settings-value">{node.colorLevel}</span>
       </div>
     </div>
   );

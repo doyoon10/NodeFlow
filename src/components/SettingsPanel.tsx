@@ -21,10 +21,23 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
     (s) => s.setRigidDragFormation,
   );
   const alignAll = useRoadmapStore((s) => s.alignAll);
+  const freezeAligned = useRoadmapStore((s) => s.freezeAligned);
 
   function enableAligned() {
-    setNodeArrangement('aligned');
+    // alignAll이 되돌리기 스냅샷에 "전환 직전" 배치 모드(free)를 같이 남겨야 하므로,
+    // 모드를 바꾸기 전에 먼저 호출해야 한다 — 순서가 바뀌면 Ctrl+Z 했을 때 위치는
+    // 되돌아가도 모드가 aligned로 남아서 노드가 겹쳐 보인다.
     alignAll(nodeSizeScale);
+    setNodeArrangement('aligned');
+  }
+
+  function enableFree() {
+    // 정렬 모드에서 보이던 모양은 화면에서만 클램프/겹침-회피가 적용된 표시 좌표라, 저장된
+    // 좌표는 다를 수 있다. 이미 자유 모드면 저장 좌표를 건드릴 필요가 없고(오히려 자유롭게
+    // 멀리 둔 노드를 부모 범위로 당겨버리는 부작용이 생김), 정렬 → 자유로 전환할 때만
+    // 지금 보이는 모양을 그대로 저장 좌표로 확정해서 모양이 안 흐트러지게 한다.
+    if (nodeArrangement === 'aligned') freezeAligned(nodeSizeScale);
+    setNodeArrangement('free');
   }
 
   return (
@@ -45,8 +58,8 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
               type="button"
               className={!showEdges ? 'settings-segment settings-segment-active' : 'settings-segment'}
               onClick={() => {
-                setShowEdges(false);
                 alignAll(nodeSizeScale);
+                setShowEdges(false);
               }}
             >
               표시하지 않음
@@ -62,7 +75,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
               className={
                 nodeArrangement === 'free' ? 'settings-segment settings-segment-active' : 'settings-segment'
               }
-              onClick={() => setNodeArrangement('free')}
+              onClick={enableFree}
             >
               자유
             </button>

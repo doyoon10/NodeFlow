@@ -4,14 +4,20 @@ import { useViewportStore } from '../store/viewportStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { RoadmapNodeShape } from './RoadmapNodeShape';
 import { NodeContextMenu } from './NodeContextMenu';
-import { NodeEditPanel } from './NodeEditPanel';
+import { NodeDocumentPanel } from './NodeDocumentPanel';
+import { NodeColorPopup } from './NodeColorPopup';
 import type { Position, RoadmapNode, SizeLevel } from '../types/roadmap';
 import {
   SIZE_LEVEL_DIAMETER,
   LABEL_MIN_RENDERED_DIAMETER,
   resolveNodeRenderColor,
+  getOrbitRadius,
+  getMinSeparation,
+  SIBLING_ARC_GAP,
+  forEachNearbyPair,
+  CANVAS_BACKGROUND_COLOR,
 } from '../types/roadmap';
-import { getNodeProgress } from '../types/progress';
+import { computeAllNodeProgress } from '../types/progress';
 
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 8;
@@ -26,16 +32,20 @@ const PROGRESS_ACCENT_COLOR: Record<SizeLevel, string> = {
   3: '#B3C6DB',
 };
 
-/** 조상 중 하나라도 collapsed면 이 노드는 흡수되어 숨겨진 상태. */
+/**
+ * 조상 중 하나라도 collapsed면(자기 자식들을 숨김) 이 노드는 흡수되어 숨겨진 상태.
+ * 이 노드 자신이나 조상 중 하나가 folded면(개별 접기로 부모에게 흡수됨) 마찬가지로 숨김.
+ */
 function isNodeVisible(
   node: RoadmapNode,
   nodes: Record<string, RoadmapNode>,
 ): boolean {
+  if (node.folded) return false;
   let current = node;
   while (current.parentId) {
     const parent = nodes[current.parentId];
     if (!parent) return true;
-    if (parent.collapsed) return false;
+    if (parent.collapsed || parent.folded) return false;
     current = parent;
   }
   return true;
@@ -72,6 +82,20 @@ function countDescendants(
   return count;
 }
 
+/** 개별 접기(folded)된 직속 자식들 때문에 이 노드 안에 숨겨져 있는 노드 수(자식 자신 + 그 하위 트리 전체). */
+function countFoldedHidden(
+  node: RoadmapNode,
+  nodes: Record<string, RoadmapNode>,
+): number {
+  let count = 0;
+  for (const childId of node.childIds) {
+    const child = nodes[childId];
+    if (!child || !child.folded) continue;
+    count += 1 + countDescendants(child, nodes);
+  }
+  return count;
+}
+
 /** 자식(depth 1)부터 손자(depth 2)까지, 서브트리 전체의 id와 각자의 깊이를 함께 모음. */
 function collectDescendantsWithDepth(
   node: RoadmapNode,
@@ -85,6 +109,10 @@ function collectDescendantsWithDepth(
     for (const childId of current.childIds) {
       const child = nodes[childId];
       if (!child) continue;
+      // child가 개별 접기(folded)로 이미 부모에게 흡수되어 숨겨진 상태면, 이 노드도 그
+      // 자손들도 화면에 없는 상태이므로 다른 조상의 애니메이션에 끼워 넣지 않는다 — 안 그러면
+      // 이미 숨겨진 노드가 엉뚱한 애니메이션 중에 잠깐 다시 나타나 보이는 문제가 생긴다.
+      if (child.folded) continue;
       ids.add(child.id);
       depths.set(child.id, depth);
       if (depth > maxDepth) maxDepth = depth;
@@ -97,6 +125,33 @@ function collectDescendantsWithDepth(
   walk(node, 1);
 
   return { ids, depths, maxDepth };
+}
+
+/** ancestorId가 nodeId의 조상(부모, 조부모, …)인지 — 자기 자신은 조상으로 치지 않는다. */
+function isAncestorOf(
+  ancestorId: string,
+  nodeId: string,
+  nodes: Record<string, RoadmapNode>,
+): boolean {
+  let current = nodes[nodeId];
+  while (current?.parentId) {
+    if (current.parentId === ancestorId) return true;
+    current = nodes[current.parentId];
+  }
+  return false;
+}
+
+/**
+ * "자손이 아니면 이 노드의 영역 안으로 못 들어온다"는 규칙은 정렬 모드에서도 다시
+ * 껐다 — 항상 0(영역 없음)을 반환한다. 자식이 부모로부터 정확히 궤도 반지름에 고정되는
+ * 동작(getOrbitRadius/clampNearParent)은 이 함수와 별개라 그대로 유지된다.
+ */
+function getTerritoryRadius(
+  _node: RoadmapNode,
+  _nodes: Record<string, RoadmapNode>,
+  _nodeSizeScale: number,
+): number {
+  return 0;
 }
 
 /** 라벨 편집 인풋에 실제로 적용되는 폰트 — App.css의 --font-ui와 맞춤. */
@@ -117,6 +172,8 @@ function measureTextWidth(
 
 const GOO_FILTER_ID = 'roadmap-goo';
 const GRID_DOT_PATTERN_ID = 'roadmap-grid-dots';
+/** 숨은 노드 개수 배지 색 — 꾸밈 없이 이 단색 하나로 통일. */
+const HIDDEN_BADGE_COLOR = '#8b7bff';
 /** 배경 점 그리드 한 칸의 월드 좌표계 크기(px). */
 const GRID_SIZE = 24;
 /**
@@ -145,6 +202,8 @@ const EDGE_REVEAL_START = 0.75;
 const GOO_SIZE_COMPENSATION = 1.12;
 
 interface MergeTransition {
+  /** 이 트랜지션 하나를 식별하는 고유 키 — 여러 트랜지션이 동시에 재생될 때 배열에서 갱신/제거하는 데 씀. */
+  key: string;
   parentId: string;
   direction: 'collapsing' | 'expanding';
   progress: number;
@@ -331,59 +390,60 @@ function findMagnetTarget(
   return closestId;
 }
 
-/** 노드끼리 겹칠 때 벌리는 최소 여유 간격(px, world 단위). */
-const OVERLAP_MARGIN = 6;
-
 /**
- * 연결 모드가 아닐 때는 어떤 노드끼리도 안 겹치게 밀어냄(자석의 같은 극) — 드래그 중인
- * 노드는 마우스를 그대로 따라가고, 그 자리에 겹치게 된 다른(상대) 노드들이 밀려난다.
- * 크기 단계와 무관하게 모든 노드 쌍에 적용된다.
+ * 연결 모드가 아닐 때는 드래그 중인 노드가 다른 노드의 최소 거리 안으로, 또는 자기 자손이
+ * 아닌 노드의 영역(territoryRadius) 안으로 못 들어가게 막는다 — 상대 노드를 밀어내는 게
+ * 아니라, 드래그 중인 노드 자신의 목표 좌표를 그 경계선까지만 허용하고 더는 가까워지지 않게
+ * 고정한다(벽에 부딪힌 것처럼). 여러 노드에 동시에 가까워질 수 있어서(구석에 낄 때) 몇 번
+ * 반복해서 모든 상대에 대해 최소 거리를 만족하는 지점으로 수렴시킨다.
  */
-function pushAwayOverlapping(
-  draggedPos: Position,
-  draggedId: string,
-  sizeLevel: SizeLevel,
-  visibleNodes: RoadmapNode[],
+function resolveDragCollisions(
+  pos: Position,
+  draggedSizeLevel: SizeLevel,
+  draggedTerritoryRadius: number,
+  obstacles: {
+    position: Position;
+    sizeLevel: SizeLevel;
+    territoryRadius: number;
+    isSibling: boolean;
+  }[],
   nodeSizeScale: number,
-): { id: string; position: Position }[] {
-  const r1 = (SIZE_LEVEL_DIAMETER[sizeLevel] * nodeSizeScale) / 2;
-  const pushes: { id: string; position: Position }[] = [];
+): Position {
+  let x = pos.x;
+  let y = pos.y;
+  const r1 = (SIZE_LEVEL_DIAMETER[draggedSizeLevel] * nodeSizeScale) / 2;
 
-  for (const other of visibleNodes) {
-    if (other.id === draggedId) continue;
+  for (let iteration = 0; iteration < 6; iteration++) {
+    let adjusted = false;
+    for (const other of obstacles) {
+      const r2 = (SIZE_LEVEL_DIAMETER[other.sizeLevel] * nodeSizeScale) / 2;
+      const minDist = getMinSeparation(
+        r1,
+        draggedTerritoryRadius,
+        r2,
+        other.territoryRadius,
+        other.isSibling ? SIBLING_ARC_GAP : undefined,
+      );
+      const dx = x - other.position.x;
+      const dy = y - other.position.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= minDist) continue;
 
-    const r2 = (SIZE_LEVEL_DIAMETER[other.sizeLevel] * nodeSizeScale) / 2;
-    const minDist = r1 + r2 + OVERLAP_MARGIN;
-    const dx = other.position.x - draggedPos.x;
-    const dy = other.position.y - draggedPos.y;
-    const dist = Math.hypot(dx, dy);
-
-    if (dist >= minDist) continue;
-    if (dist < 0.001) {
-      pushes.push({
-        id: other.id,
-        position: { x: other.position.x + minDist, y: other.position.y },
-      });
-      continue;
+      adjusted = true;
+      const ux = dist < 0.001 ? 1 : dx / dist;
+      const uy = dist < 0.001 ? 0 : dy / dist;
+      x = other.position.x + ux * minDist;
+      y = other.position.y + uy * minDist;
     }
-    const push = minDist - dist;
-    pushes.push({
-      id: other.id,
-      position: {
-        x: other.position.x + (dx / dist) * push,
-        y: other.position.y + (dy / dist) * push,
-      },
-    });
+    if (!adjusted) break;
   }
 
-  return pushes;
+  return { x, y };
 }
 
-/** 부모 기준으로 자식이 벗어날 수 있는 최대 거리에 더해지는 여유값(연결선 숨김 모드용). */
-const PARENT_RANGE_SLACK = 40;
-
 /**
- * 좌표가 부모 중심(parentPos)에서 최대 허용 거리보다 멀면, 그 방향을 유지한 채 경계선 위로 당겨온다.
+ * 좌표를 부모 중심(parentPos)에서 정확히 궤도 반지름 거리에 고정한다 — 방향(각도)은 유지한
+ * 채 반지름만 스냅한다. 자식은 부모로부터 항상 정확히 이 거리에 있고 각도로만 움직인다.
  * parentPos는 부모의 raw 저장 위치가 아니라 "화면에 실제로 그려지는" 위치를 넘겨야 한다 —
  * 그래야 여러 단계 위 조상이 움직였을 때 그 변위가 자식 → 손자로 그대로 이어진다.
  */
@@ -395,17 +455,14 @@ function clampNearParent(
   childSizeLevel: SizeLevel,
   nodeSizeScale: number,
 ): Position {
-  const parentRadius =
-    (SIZE_LEVEL_DIAMETER[parentSizeLevel] * nodeSizeScale) / 2;
-  const childRadius = (SIZE_LEVEL_DIAMETER[childSizeLevel] * nodeSizeScale) / 2;
-  const maxRange = parentRadius + childRadius + PARENT_RANGE_SLACK;
+  const orbit = getOrbitRadius(parentSizeLevel, childSizeLevel, nodeSizeScale);
 
   const dx = x - parentPos.x;
   const dy = y - parentPos.y;
   const dist = Math.hypot(dx, dy);
-  if (dist <= maxRange || dist === 0) return { x, y };
+  if (dist < 0.001) return { x: parentPos.x + orbit, y: parentPos.y };
 
-  const scale = maxRange / dist;
+  const scale = orbit / dist;
   return {
     x: parentPos.x + dx * scale,
     y: parentPos.y + dy * scale,
@@ -438,9 +495,13 @@ export function Canvas() {
   const toggleCollapsed = useRoadmapStore((s) => s.toggleCollapsed);
   const setAllCollapsed = useRoadmapStore((s) => s.setAllCollapsed);
   const setNodeCollapsed = useRoadmapStore((s) => s.setNodeCollapsed);
+  const foldNode = useRoadmapStore((s) => s.foldNode);
+  const unfoldNode = useRoadmapStore((s) => s.unfoldNode);
+  const setNodeFolded = useRoadmapStore((s) => s.setNodeFolded);
   const toggleCompleted = useRoadmapStore((s) => s.toggleCompleted);
   const setNodeLabel = useRoadmapStore((s) => s.setNodeLabel);
   const setNodeStyle = useRoadmapStore((s) => s.setNodeStyle);
+  const setNodeContent = useRoadmapStore((s) => s.setNodeContent);
   const connectNodes = useRoadmapStore((s) => s.connectNodes);
   const disconnectNodes = useRoadmapStore((s) => s.disconnectNodes);
   const copySubtree = useRoadmapStore((s) => s.copySubtree);
@@ -519,14 +580,15 @@ export function Canvas() {
       let pos = node.position;
       if (node.parentId) {
         const parent = nodes[node.parentId];
-        if (parent) {
+        const firstChild = parent ? nodes[parent.childIds[0]] : null;
+        if (parent && firstChild) {
           const parentPos = resolveClamped(parent);
           pos = clampNearParent(
             node.position.x,
             node.position.y,
             parentPos,
             parent.sizeLevel,
-            node.sizeLevel,
+            firstChild.sizeLevel,
             nodeSizeScale,
           );
         }
@@ -536,28 +598,67 @@ export function Canvas() {
     }
     for (const node of allNodes) resolveClamped(node);
 
-    for (const node of allNodes) {
-      if (grabbedSubtreeIds.has(node.id)) continue;
-      const r1 = (SIZE_LEVEL_DIAMETER[node.sizeLevel] * nodeSizeScale) / 2;
-      let pos = posMap[node.id];
-      for (const other of allNodes) {
-        if (other.id === node.id) continue;
-        const otherPos = posMap[other.id];
-        const r2 = (SIZE_LEVEL_DIAMETER[other.sizeLevel] * nodeSizeScale) / 2;
-        const minDist = r1 + r2 + OVERLAP_MARGIN;
-        const dx = pos.x - otherPos.x;
-        const dy = pos.y - otherPos.y;
-        const dist = Math.hypot(dx, dy);
-        if (dist >= minDist) continue;
-        if (dist < 0.001) {
-          pos = { x: pos.x + minDist, y: pos.y };
-          continue;
+    // 조상-자손 관계인 쌍은 건드리지 않는다 — 그 사이는 clampNearParent가 이미 정확한 궤도
+    // 거리로 고정했으므로, 여기서 또 밀면 그 고정이 깨진다. 무관한 쌍끼리만 겹치거나 서로의
+    // 영역(territoryRadius)을 침범하면 벌린다.
+    //
+    // 지금 드래그로 붙잡고 있는 노드 자신은 이 루프에서 절대 밀지 않는다 — 각 노드가 자기
+    // 자신의 posMap만 바꾸는 비대칭 패스라(상대는 안 건드림, 상대는 자기 차례가 왔을 때 따로
+    // 밀림), 붙잡은 노드를 여기서도 건드리면 handlePointerMove의 resolveDragCollisions가
+    // 실시간으로 계산한 정확한 위치가 화면에서 다시 흔들릴 수 있다.
+    //
+    // 전체 쌍(O(n²))을 다 보면 노드가 1000개 안팎일 때 매 렌더링(드래그 중 매 프레임 포함)마다
+    // 눈에 띄게 느려지므로, 격자로 가까운 쌍만 걸러서(forEachNearbyPair) 검사한다. 쌍 하나당
+    // 두 방향(서로가 서로를 밀어내는지) 다 확인해서 기존의 "각자 자기 자신만 민다" 동작을
+    // 그대로 유지한다.
+    const ALIGNED_PUSH_CELL_SIZE = 400;
+    forEachNearbyPair(
+      allNodes,
+      (n) => posMap[n.id],
+      ALIGNED_PUSH_CELL_SIZE,
+      (nodeA, nodeB) => {
+        for (const [node, other] of [
+          [nodeA, nodeB],
+          [nodeB, nodeA],
+        ] as const) {
+          if (grabbedSubtreeIds.has(node.id) || node.id === grabbedNodeId) continue;
+          if (
+            isAncestorOf(node.id, other.id, nodes) ||
+            isAncestorOf(other.id, node.id, nodes)
+          )
+            continue;
+
+          const r1 = (SIZE_LEVEL_DIAMETER[node.sizeLevel] * nodeSizeScale) / 2;
+          const territory1 = getTerritoryRadius(node, nodes, nodeSizeScale);
+          const otherPos = posMap[other.id];
+          const r2 = (SIZE_LEVEL_DIAMETER[other.sizeLevel] * nodeSizeScale) / 2;
+          const territory2 = getTerritoryRadius(other, nodes, nodeSizeScale);
+          const minDist = getMinSeparation(
+            r1,
+            territory1,
+            r2,
+            territory2,
+            node.parentId && node.parentId === other.parentId
+              ? SIBLING_ARC_GAP
+              : undefined,
+          );
+          const pos = posMap[node.id];
+          const dx = pos.x - otherPos.x;
+          const dy = pos.y - otherPos.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist >= minDist) continue;
+          if (dist < 0.001) {
+            posMap[node.id] = { x: pos.x + minDist, y: pos.y };
+            continue;
+          }
+          const push = minDist - dist;
+          posMap[node.id] = {
+            x: pos.x + (dx / dist) * push,
+            y: pos.y + (dy / dist) * push,
+          };
         }
-        const push = minDist - dist;
-        pos = { x: pos.x + (dx / dist) * push, y: pos.y + (dy / dist) * push };
-      }
-      posMap[node.id] = pos;
-    }
+      },
+    );
 
     return posMap;
   }, [nodes, isAligned, nodeSizeScale, grabbedNodeId, rigidDragFormation]);
@@ -583,26 +684,51 @@ export function Canvas() {
     y: number;
     nodeId: string;
   } | null>(null);
-  /** 컨텍스트 메뉴의 "편집"으로 여는 도형/색상 편집 패널. */
-  const [editPanel, setEditPanel] = useState<{
+  /** 컨텍스트 메뉴의 "편집"으로 여는, 노드마다 딸린 문서를 쓰는 오른쪽 사이드바. */
+  const [docPanelNodeId, setDocPanelNodeId] = useState<string | null>(null);
+  /** 문서 패널 세션 중 타이핑이 여러 번 바뀌어도 되돌리기는 한 단계로 묶기 위한 플래그. */
+  const docPanelCheckpointedRef = useRef(false);
+  /** 컨텍스트 메뉴의 "색상"으로 여는 채우기/색 진하기 팝업. */
+  const [colorPopup, setColorPopup] = useState<{
     x: number;
     y: number;
     nodeId: string;
   } | null>(null);
-  /** 편집 패널 세션 중 색상 드래그로 여러 번 바뀌어도 되돌리기는 한 단계로 묶기 위한 플래그. */
-  const editPanelCheckpointedRef = useRef(false);
+  /** 색상 팝업 세션 중 여러 번 바뀌어도 되돌리기는 한 단계로 묶기 위한 플래그. */
+  const colorPopupCheckpointedRef = useRef(false);
   /** 라벨 더블클릭으로 이름을 고치고 있는 노드. */
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
-  const [transition, setTransition] = useState<MergeTransition | null>(null);
+  // 접기/펼치기 애니메이션은 이제 여러 개가 동시에 재생될 수 있다(예: 상위 노드 펼치기가
+  // 중첩된 개별 접기 여러 개를 한꺼번에 드러낼 때) — 하나가 끝나길 기다렸다가 다음 걸 시작하면
+  // 눈에 띄는 시간차가 생기므로, 단일 값이 아니라 배열로 관리해 각자 독립적으로 동시에 재생한다.
+  const [transitions, setTransitions] = useState<MergeTransition[]>([]);
   const [connectImpact, setConnectImpact] = useState<ConnectImpact | null>(
     null,
   );
   const [absorbImpact, setAbsorbImpact] = useState<AbsorbImpact | null>(null);
-  const transitionRafRef = useRef<number | null>(null);
+  const transitionKeySeq = useRef(0);
+  const transitionRafRefs = useRef<Map<string, number>>(new Map());
   const connectImpactRafRef = useRef<number | null>(null);
   const absorbImpactRafRef = useRef<number | null>(null);
+
+  function scheduleTransitionFrame(key: string, callback: FrameRequestCallback) {
+    transitionRafRefs.current.set(key, requestAnimationFrame(callback));
+  }
+  function cancelTransitionFrame(key: string) {
+    const raf = transitionRafRefs.current.get(key);
+    if (raf !== undefined) {
+      cancelAnimationFrame(raf);
+      transitionRafRefs.current.delete(key);
+    }
+  }
+  function upsertTransition(next: MergeTransition) {
+    setTransitions((prev) => [...prev.filter((t) => t.key !== next.key), next]);
+  }
+  function removeTransition(key: string) {
+    setTransitions((prev) => prev.filter((t) => t.key !== key));
+  }
 
   function startConnectImpact(x: number, y: number, baseRadius: number) {
     const start = performance.now();
@@ -704,13 +830,12 @@ export function Canvas() {
     const start = performance.now();
     let finished = false;
     let impactFired = false;
+    const key = `merge-${transitionKeySeq.current++}`;
 
     function finish() {
       if (finished) return;
       finished = true;
-      if (transitionRafRef.current)
-        cancelAnimationFrame(transitionRafRef.current);
-      transitionRafRef.current = null;
+      cancelTransitionFrame(key);
       // collapsing이면 접기 애니메이션이 끝난 지금 collapsed로, expanding이면 펼치기 애니메이션이
       // 끝난 지금 collapsed 해제로 — 어느 방향이든 애니메이션이 다 끝난 뒤에야 실제 상태를 바꿔서,
       // 정적 레이아웃이 애니메이션보다 먼저 반영되며 잠깐 깜빡이는 문제를 막는다.
@@ -719,7 +844,7 @@ export function Canvas() {
       } else {
         toggleCollapsed(parentId);
       }
-      setTransition(null);
+      removeTransition(key);
     }
 
     function step(now: number) {
@@ -734,7 +859,8 @@ export function Canvas() {
           startAbsorbImpact(parent, directChildren);
         }
       }
-      setTransition({
+      upsertTransition({
+        key,
         parentId,
         direction,
         progress,
@@ -743,15 +869,129 @@ export function Canvas() {
         maxDepth,
       });
       if (progress < 1) {
-        transitionRafRef.current = requestAnimationFrame(step);
+        scheduleTransitionFrame(key, step);
       } else {
         finish();
       }
     }
-    if (transitionRafRef.current)
-      cancelAnimationFrame(transitionRafRef.current);
-    transitionRafRef.current = requestAnimationFrame(step);
+    cancelTransitionFrame(key);
+    scheduleTransitionFrame(key, step);
     // 탭이 백그라운드라 rAF가 멈춰도(예: 다른 창으로 전환) 상태 전환은 반드시 끝나도록 보강.
+    setTimeout(finish, durationMs + 80);
+  }
+
+  /** child 자신 + 그 하위 트리 전체를, "부모(child.parentId) 기준" 깊이로 모음 — child 자신이 깊이 1. */
+  function collectFoldTargets(child: RoadmapNode) {
+    const { ids, depths, maxDepth } = collectDescendantsWithDepth(child, nodes);
+    const descendantIds = new Set<string>([child.id, ...ids]);
+    const descendantDepths = new Map<string, number>([[child.id, 1]]);
+    for (const [id, depth] of depths) descendantDepths.set(id, depth + 1);
+    return { descendantIds, descendantDepths, maxDepth: maxDepth + 1 };
+  }
+
+  /**
+   * 개별 접기: 컨텍스트 메뉴의 "접기" — childId 노드(와 그 하위 트리 전체)만 자신의 부모 쪽으로
+   * 흡수 애니메이션 후 사라짐. 부모의 다른 자식(형제)들은 그대로 남아있음(startMergeTransition의
+   * "부모가 자기 자식 전부를 흡수"와 달리, 여기선 부모가 이 자식 하나만 흡수).
+   */
+  function startFoldTransition(childId: string) {
+    const child = nodes[childId];
+    if (!child || !child.parentId) return;
+    const parent = nodes[child.parentId];
+    if (!parent) return;
+    const { descendantIds, descendantDepths, maxDepth } =
+      collectFoldTargets(child);
+    const durationMs = MERGE_ANIMATION_MS * Math.max(1, maxDepth);
+    const start = performance.now();
+    let finished = false;
+    let impactFired = false;
+    const key = `fold-${transitionKeySeq.current++}`;
+
+    function finish() {
+      if (finished) return;
+      finished = true;
+      cancelTransitionFrame(key);
+      foldNode(childId);
+      removeTransition(key);
+    }
+
+    function step(now: number) {
+      const progress = Math.min(1, (now - start) / durationMs);
+      if (!impactFired) {
+        const childLocalRaw = depthLocalRaw(progress, 1, maxDepth);
+        if (childLocalRaw > ABSORB_TRIGGER_PROGRESS) {
+          impactFired = true;
+          startAbsorbImpact(parent, [child]);
+        }
+      }
+      upsertTransition({
+        key,
+        parentId: parent.id,
+        direction: 'collapsing',
+        progress,
+        descendantIds,
+        descendantDepths,
+        maxDepth,
+      });
+      if (progress < 1) {
+        scheduleTransitionFrame(key, step);
+      } else {
+        finish();
+      }
+    }
+    cancelTransitionFrame(key);
+    scheduleTransitionFrame(key, step);
+    setTimeout(finish, durationMs + 80);
+  }
+
+  /** 개별 펼치기: foldNode로 접은 childId 노드를 부모에서 다시 꺼내는 반대 애니메이션. */
+  function startUnfoldTransition(
+    childId: string,
+    /** 기본 동작(단일 노드 unfoldNode) 대신 실행할 완료 콜백 — unfoldCascade가 중첩된 개별
+     *  접기를 이어붙일 때, 히스토리를 노드별로 쌓지 않고 직접 상태 반영 시점을 제어하기 위해 씀. */
+    onDone?: () => void,
+  ) {
+    const child = nodes[childId];
+    if (!child || !child.parentId) return;
+    const parent = nodes[child.parentId];
+    if (!parent) return;
+    const { descendantIds, descendantDepths } = collectFoldTargets(child);
+    const durationMs = MERGE_ANIMATION_MS;
+    const start = performance.now();
+    let finished = false;
+    const key = `unfold-${transitionKeySeq.current++}`;
+
+    function finish() {
+      if (finished) return;
+      finished = true;
+      cancelTransitionFrame(key);
+      if (onDone) {
+        onDone();
+      } else {
+        unfoldNode(childId);
+      }
+      removeTransition(key);
+    }
+
+    function step(now: number) {
+      const progress = Math.min(1, (now - start) / durationMs);
+      upsertTransition({
+        key,
+        parentId: parent.id,
+        direction: 'expanding',
+        progress,
+        descendantIds,
+        descendantDepths,
+        maxDepth: 1,
+      });
+      if (progress < 1) {
+        scheduleTransitionFrame(key, step);
+      } else {
+        finish();
+      }
+    }
+    cancelTransitionFrame(key);
+    scheduleTransitionFrame(key, step);
     setTimeout(finish, durationMs + 80);
   }
 
@@ -781,44 +1021,50 @@ export function Canvas() {
   }
 
   /**
-   * 툴바의 "모두 펼치기": 펼치기 애니메이션은 한 번에 한 단계(직속 자식)만 드러내므로,
-   * 루트부터 시작해 방금 드러난 자식 중 아직 접혀있고 자식이 있는 노드를 계속 큐에 넣어
-   * 트리 전체가 펼쳐질 때까지 단계별로 이어붙인다. 매 단계마다 store를 직접 바꾸므로
-   * 시작 전에 checkpoint 한 번으로 전체를 되돌리기 한 단계에 묶는다.
+   * 숨겨진 노드를 전부 드러냄 — collapsed(자기 자식들 숨김)든 folded(자신이 부모에게 개별
+   * 흡수됨)든 가리지 않고, 트리 전체를 미리 한 번에 훑어(지금 nodes 상태로 이미 다 알 수 있으므로
+   * 하나가 끝나길 기다릴 필요가 없음) 숨겨진 노드를 모두 찾아낸 뒤 전부 동시에 애니메이션을
+   * 재생한다 — 트랜지션이 이제 배열이라 여러 개가 겹쳐 재생돼도 되므로, 순서대로 기다리며 생기던
+   * 시간차 없이 한꺼번에 펼쳐진다. 매 단계마다 store를 직접 바꾸므로 시작 전에 checkpoint 한 번으로
+   * 전체를 되돌리기 한 단계에 묶는다.
    */
-  function runExpandAll() {
-    const queue = rootIds.filter((id) => {
+  function revealCascade(startIds: string[]) {
+    const targets: string[] = [];
+    const seen = new Set<string>();
+    function collect(id: string) {
+      if (seen.has(id)) return;
+      seen.add(id);
       const n = nodes[id];
-      return n && n.childIds.length > 0 && n.collapsed;
-    });
-    if (queue.length === 0) return;
-    checkpoint();
-    function step() {
-      const id = queue.shift();
-      if (!id) return;
-      const current = useRoadmapStore.getState().nodes[id];
-      if (!current) {
-        step();
-        return;
-      }
-      startMergeTransition(id, 'expanding', () => {
-        setNodeCollapsed(id, false);
-        for (const childId of current.childIds) {
-          const child = useRoadmapStore.getState().nodes[childId];
-          if (child && child.childIds.length > 0 && child.collapsed) {
-            queue.push(childId);
-          }
-        }
-        step();
-      });
+      if (!n) return;
+      if (n.collapsed || n.folded) targets.push(id);
+      for (const childId of n.childIds) collect(childId);
     }
-    step();
+    for (const id of startIds) collect(id);
+    if (targets.length === 0) return;
+    checkpoint();
+    for (const id of targets) {
+      const current = nodes[id];
+      if (!current) continue;
+      // 한 노드가 folded와 collapsed를 동시에 가진 경우 둘 다 독립적으로 동시에 재생.
+      if (current.folded) {
+        startUnfoldTransition(id, () => setNodeFolded(id, false));
+      }
+      if (current.collapsed) {
+        startMergeTransition(id, 'expanding', () => setNodeCollapsed(id, false));
+      }
+    }
+  }
+
+  /** 툴바의 "모두 펼치기": 모든 루트에서 시작해 트리 전체가 펼쳐질 때까지 캐스케이드. */
+  function runExpandAll() {
+    revealCascade(rootIds);
   }
 
   useEffect(() => {
     return () => {
-      if (transitionRafRef.current)
-        cancelAnimationFrame(transitionRafRef.current);
+      const rafMap = transitionRafRefs.current;
+      for (const raf of rafMap.values()) cancelAnimationFrame(raf);
+      rafMap.clear();
       if (connectImpactRafRef.current)
         cancelAnimationFrame(connectImpactRafRef.current);
       if (absorbImpactRafRef.current)
@@ -827,20 +1073,26 @@ export function Canvas() {
   }, []);
 
   /**
-   * 자기 자신의 직속 부모(transition.parentId가 아니라 node.parentId) 쪽으로 합쳐지고, 그 부모의
-   * 위치도 재귀적으로 이 함수로 구한다 — 부모가 아직 자기 차례가 안 됐으면 제자리(base)를 반환하고,
-   * 부모 차례가 되면 부모도 "자기" 부모 쪽으로 움직인 위치를 반환한다. 그래서 최하위 노드는 먼저
-   * (아직 안 움직이는) 직속 부모에게 합쳐지고, 그 부모가 다 합쳐진 뒤에야(mergedAmount=1이 되어
-   * 부모 위치와 정확히 겹친 채로) 그 부모가 자기 부모 쪽으로 이어서 움직이는 진짜 캐스케이드가 된다.
+   * 자기 자신의 직속 부모(속한 트랜지션의 parentId가 아니라 node.parentId) 쪽으로 합쳐지고, 그
+   * 부모의 위치도 재귀적으로 이 함수로 구한다 — 부모가 아직 자기 차례가 안 됐으면 제자리(base)를
+   * 반환하고, 부모 차례가 되면 부모도 "자기" 부모 쪽으로 움직인 위치를 반환한다. 그래서 최하위
+   * 노드는 먼저 (아직 안 움직이는) 직속 부모에게 합쳐지고, 그 부모가 다 합쳐진 뒤에야
+   * (mergedAmount=1이 되어 부모 위치와 정확히 겹친 채로) 그 부모가 자기 부모 쪽으로 이어서
+   * 움직이는 진짜 캐스케이드가 된다. 여러 트랜지션이 동시에 재생 중일 수 있으므로, 이 노드가
+   * 속한 트랜지션을 배열에서 찾아서 쓴다(부모가 다른 트랜지션에 속해 있어도 재귀 호출이 알아서
+   * 그 트랜지션을 찾아 합성됨).
    */
   function getRenderPosition(node: RoadmapNode): { x: number; y: number } {
     const base = getBasePosition(node);
-    if (!transition || !transition.descendantIds.has(node.id)) return base;
+    const activeTransition = transitions.find((t) =>
+      t.descendantIds.has(node.id),
+    );
+    if (!activeTransition) return base;
     if (!node.parentId) return base;
     const parent = nodes[node.parentId];
     if (!parent) return base;
     const parentPos = getRenderPosition(parent);
-    const mergedAmount = computeMergedAmount(node, transition);
+    const mergedAmount = computeMergedAmount(node, activeTransition);
     return {
       x: base.x + (parentPos.x - base.x) * mergedAmount,
       y: base.y + (parentPos.y - base.y) * mergedAmount,
@@ -853,6 +1105,15 @@ export function Canvas() {
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
+      // 라벨 이름 편집 인풋처럼 텍스트를 입력 중일 때는 이 전역 단축키(복사/붙여넣기/삭제/
+      // 되돌리기)가 끼어들면 안 됨 — 브라우저 기본 텍스트 복사/붙여넣기/백스페이스가 먹히도록
+      // 그대로 통과시킨다.
+      const target = e.target as HTMLElement | null;
+      const isEditingText =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        !!target?.isContentEditable;
+      if (isEditingText) return;
       if (e.key === 'Escape') {
         setContextMenu(null);
         return;
@@ -933,17 +1194,25 @@ export function Canvas() {
     rootIds,
   ]);
 
-  const nodeList = Object.values(nodes).filter((node) =>
-    isNodeVisible(node, nodes),
+  // nodes가 안 바뀌었으면(흡수/확장 애니메이션처럼 매 프레임 재렌더링만 일어나는 경우) 다시
+  // 계산하지 않는다 — 그냥 매 렌더링마다 계산하면 노드가 많을 때(1000개 안팎) 애니메이션 내내
+  // 매 프레임 트리 전체를 다시 훑게 되어 눈에 띄게 느려진다.
+  const nodeList = useMemo(
+    () => Object.values(nodes).filter((node) => isNodeVisible(node, nodes)),
+    [nodes],
   );
+  const progressMap = useMemo(() => computeAllNodeProgress(nodes), [nodes]);
 
   // 흡수/확장 트랜지션 중인 부모+자식은 goo 블롭 그룹이 이미 그려주고 있으므로, 평소 노드 렌더링
   // 목록에서는 빼야 한다 — 안 그러면 뭉개진 블롭 위에 원래 모양의 노드가 그대로 겹쳐서, "합쳐지는데
   // 작은 노드들이 안 사라지고 겹쳐 보이는" 이중 렌더링 문제가 생긴다. 연결선(edge)은 페이드로 이미
   // 자연스럽게 처리되고 있어서 그대로 두고, 노드 도형/라벨에만 적용한다.
-  const transitionHiddenIds = transition
-    ? new Set<string>([transition.parentId, ...transition.descendantIds])
-    : null;
+  const transitionHiddenIds =
+    transitions.length > 0
+      ? new Set<string>(
+          transitions.flatMap((t) => [t.parentId, ...t.descendantIds]),
+        )
+      : null;
   const staticNodeList = transitionHiddenIds
     ? nodeList.filter((node) => !transitionHiddenIds.has(node.id))
     : nodeList;
@@ -955,7 +1224,8 @@ export function Canvas() {
   // 단, 흡수/확장 애니메이션이 재생 중일 때는 끔 — 클릭한 노드가 여전히 hover 상태로 남아 있어서
   // 안 그러면 애니메이션 내내 나머지 캔버스 전체가 흐려진 채로 있게 되는데, 그건 그냥 "노드가 점성
   // 있게 이동해서 합쳐지는" 것과 무관한 딴 효과라 애니메이션 중엔 방해만 됨.
-  const activeNodeId = transition ? null : (grabbedNodeId ?? hoveredNodeId);
+  const activeNodeId =
+    transitions.length > 0 ? null : (grabbedNodeId ?? hoveredNodeId);
   const activeNode = activeNodeId ? nodes[activeNodeId] : null;
   const focusIds = activeNode
     ? collectConnectedComponent(activeNode.id, nodes)
@@ -1023,21 +1293,80 @@ export function Canvas() {
       let nx = drag.startWorldX + dx / zoom;
       let ny = drag.startWorldY + dy / zoom;
 
-      if (isAligned) {
-        const node = nodes[drag.nodeId];
-        const parent = node?.parentId ? nodes[node.parentId] : null;
-        if (node && parent) {
-          const parentBase = getBasePosition(parent);
+      const draggedNode = nodes[drag.nodeId];
+
+      const parent =
+        isAligned && draggedNode?.parentId ? nodes[draggedNode.parentId] : null;
+      const firstChild = parent ? nodes[parent.childIds[0]] : null;
+      const parentBase = parent ? getBasePosition(parent) : null;
+
+      const draggedSubtreeIds =
+        draggedNode && !connectMode && (draggedNode.collapsed || rigidDragFormation)
+          ? collectDescendantsWithDepth(draggedNode, nodes).ids
+          : new Set<string>();
+      // "자손 아니면 못 들어오는 영역" 개념은 정렬 모드 전용 — 자유 모드에서는 영역 반지름을
+      // 0으로 둬서(겹치지만 않으면 되는 일반 최소 거리만 남기고) 그 배치 원 자체가 없는
+      // 것처럼 동작하게 한다.
+      const draggedTerritoryRadius =
+        isAligned && draggedNode
+          ? getTerritoryRadius(draggedNode, nodes, nodeSizeScale)
+          : 0;
+      // 연결 모드가 아니면 어떤 노드와도 최소 거리 안으로, 정렬 모드라면 자기 자손이 아닌
+      // 노드의 영역 안으로도 못 들어가게, 드래그 중인 노드 자신의 목표 좌표를 그 경계선에서
+      // 막는다(벽에 부딪힌 것처럼) — 상대를 밀어내지 않는다. "드래그 시 하위 노드 고정"
+      // 설정이 켜져 있거나 접힌 노드면(어차피 store가 하위 트리를 통째로 옮김) 그 하위
+      // 트리는 자신과 함께 고정된 대형으로 움직이는 한 몸이라 충돌 대상에서 빼야 한다 —
+      // 안 그러면 자기 자손에게 가까워지자마자 막혀서 못 움직인다. 조상(부모, 조부모, …)도
+      // 자신이 그 영역의 자손이므로 마찬가지로 빼야 한다.
+      const obstacles =
+        !connectMode && draggedNode
+          ? nodeList
+              .filter(
+                (n) =>
+                  n.id !== drag.nodeId &&
+                  !draggedSubtreeIds.has(n.id) &&
+                  !isAncestorOf(n.id, drag.nodeId, nodes),
+              )
+              .map((n) => ({
+                position: n.position,
+                sizeLevel: n.sizeLevel,
+                territoryRadius: isAligned
+                  ? getTerritoryRadius(n, nodes, nodeSizeScale)
+                  : 0,
+                isSibling: Boolean(
+                  draggedNode.parentId && draggedNode.parentId === n.parentId,
+                ),
+              }))
+          : [];
+
+      // 부모 궤도 고정과 "다른 노드 최소 거리/영역 침범 금지"는 서로를 무효화시킬 수 있다
+      // (충돌 회피가 궤도 밖으로 밀어내면, 그다음 부모 고정이 다시 궤도 위로 당겨오면서
+      // 방금 피한 충돌이 되살아나는 식) — 그래서 두 제약을 번갈아 여러 번 적용해 함께
+      // 만족하는 지점으로 수렴시킨다.
+      for (let iteration = 0; iteration < 4; iteration++) {
+        if (parent && firstChild && parentBase) {
           const clamped = clampNearParent(
             nx,
             ny,
             parentBase,
             parent.sizeLevel,
-            node.sizeLevel,
+            firstChild.sizeLevel,
             nodeSizeScale,
           );
           nx = clamped.x;
           ny = clamped.y;
+        }
+
+        if (draggedNode && obstacles.length > 0) {
+          const resolved = resolveDragCollisions(
+            { x: nx, y: ny },
+            draggedNode.sizeLevel,
+            draggedTerritoryRadius,
+            obstacles,
+            nodeSizeScale,
+          );
+          nx = resolved.x;
+          ny = resolved.y;
         }
       }
 
@@ -1049,37 +1378,12 @@ export function Canvas() {
       }
       moveNode(drag.nodeId, nx, ny);
 
-      const draggedNode = nodes[drag.nodeId];
-
       if (connectMode) {
         // 연결 모드: 겹침 방지 없이 자유롭게 겹치고, 크기 무관하게 자석처럼 끌어당겨 연결 대상 표시.
         setMagnetTargetId(
           findMagnetTarget(drag.nodeId, nx, ny, nodeList, nodes, nodeSizeScale),
         );
       } else {
-        // 기본 모드: 연결 없음, 어떤 노드와도 겹치지 않도록 상대를 밀어냄.
-        // "드래그 시 하위 노드 고정" 설정이 켜져 있거나 접힌 노드면(어차피 store가 하위 트리를
-        // 통째로 옮김) 그 하위 트리는 moveNode가 이미 부모와 고정된 대형으로 같이 옮겨놓은
-        // 상태라 겹침 회피 대상에서 빼야 한다 — 안 그러면 부모가 자기 자손과 가까워질 때마다
-        // 자손이 또 밀려나면서 원래 모양이 흐트러진다. 설정이 꺼져 있으면(펼쳐진 노드 기준)
-        // 하위 노드는 원래처럼 독립적으로 겹침 회피 대상이 되게 비워둔다.
-        if (draggedNode) {
-          const draggedSubtreeIds =
-            draggedNode.collapsed || rigidDragFormation
-              ? collectDescendantsWithDepth(draggedNode, nodes).ids
-              : new Set<string>();
-          const pushCandidates = nodeList.filter(
-            (n) => !draggedSubtreeIds.has(n.id),
-          );
-          const pushes = pushAwayOverlapping(
-            { x: nx, y: ny },
-            drag.nodeId,
-            draggedNode.sizeLevel,
-            pushCandidates,
-            nodeSizeScale,
-          );
-          for (const p of pushes) moveNode(p.id, p.position.x, p.position.y);
-        }
         setMagnetTargetId(null);
       }
     }
@@ -1124,8 +1428,14 @@ export function Canvas() {
         } else {
           const node = nodes[drag.nodeId];
           if (node.childIds.length > 0) {
-            if (node.collapsed) {
-              startMergeTransition(drag.nodeId, 'expanding');
+            // 자식이 전부 개별 접기(folded)로 숨겨져 있어 어차피 보이는 게 하나도 없으면,
+            // 의미 없는 접기 한 번을 거치지 않고 바로 펼침 — "모두 접힌 상태면 한 번 클릭으로
+            // 나오게" 요청 그대로.
+            const hasVisibleChild = node.childIds.some(
+              (id) => !nodes[id]?.folded,
+            );
+            if (node.collapsed || !hasVisibleChild) {
+              revealCascade([drag.nodeId]);
             } else {
               startMergeTransition(drag.nodeId, 'collapsing');
             }
@@ -1153,24 +1463,49 @@ export function Canvas() {
     setGrabbedNodeId(null);
   }
 
-  function handleWheel(e: React.WheelEvent<SVGSVGElement>) {
-    e.preventDefault();
-    const rect = svgRef.current!.getBoundingClientRect();
-    const cursorX = e.clientX - rect.left;
-    const cursorY = e.clientY - rect.top;
+  // React가 onWheel을 루트에 passive 리스너로 등록해서, 거기서 e.preventDefault()를 불러도
+  // 실제로는 무시된다(트랙패드로 실제 테스트해보면 캔버스가 움직이는 동시에 브라우저 자체의
+  // 페이지 핀치줌/스크롤도 같이 발동해서 둘이 충돌해 뚝뚝 끊기고 안 움직이는 것처럼 느껴짐).
+  // 그래서 이 핸들러는 JSX onWheel 대신, 아래 useEffect에서 { passive: false }로 직접
+  // addEventListener 해서 붙인다 — 그래야 preventDefault가 실제로 브라우저 기본 동작을 막는다.
+  useEffect(() => {
+    const svgEl = svgRef.current;
+    if (!svgEl) return;
 
-    const zoomFactor = Math.exp(-e.deltaY * 0.003);
-    const newZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom * zoomFactor));
+    function handleWheel(e: WheelEvent) {
+      e.preventDefault();
 
-    const worldX = (cursorX - panX) / zoom;
-    const worldY = (cursorY - panY) / zoom;
+      // 트랙패드 핀치 확대/축소는 브라우저가 wheel 이벤트에 ctrlKey=true를 실어 보낸다
+      // (실제 Ctrl 키를 누른 채 휠을 돌리는 경우도 동일). 이 경우에만 확대/축소하고,
+      // 일반 두 손가락 스크롤(ctrlKey=false)은 화면 이동(pan)으로 처리해서 트랙패드에서
+      // 스크롤=이동, 핀치=확대축소로 다른 캔버스 툴들과 동일하게 동작하게 함.
+      const { zoom, panX, panY } = useViewportStore.getState();
 
-    setViewportValues(
-      newZoom,
-      cursorX - worldX * newZoom,
-      cursorY - worldY * newZoom,
-    );
-  }
+      if (!e.ctrlKey) {
+        setViewportValues(zoom, panX - e.deltaX, panY - e.deltaY);
+        return;
+      }
+
+      const rect = svgEl!.getBoundingClientRect();
+      const cursorX = e.clientX - rect.left;
+      const cursorY = e.clientY - rect.top;
+
+      const zoomFactor = Math.exp(-e.deltaY * 0.01);
+      const newZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom * zoomFactor));
+
+      const worldX = (cursorX - panX) / zoom;
+      const worldY = (cursorY - panY) / zoom;
+
+      setViewportValues(
+        newZoom,
+        cursorX - worldX * newZoom,
+        cursorY - worldY * newZoom,
+      );
+    }
+
+    svgEl.addEventListener('wheel', handleWheel, { passive: false });
+    return () => svgEl.removeEventListener('wheel', handleWheel);
+  }, [setViewportValues]);
 
   return (
     <>
@@ -1180,7 +1515,6 @@ export function Canvas() {
         onPointerDown={handleBackgroundPointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onWheel={handleWheel}
       >
         <defs>
           {/*
@@ -1270,17 +1604,19 @@ export function Canvas() {
               // 자리를 거의 다 잡은 뒤에야(EDGE_REVEAL_START 이후) 선이 뒤따라 생긴다.
               // (이 값은 이미 매 프레임 계산된 값이라, hover용 150ms CSS transition을 얹으면 오히려
               // 한 박자 밀려 보이므로 이 경우엔 transition을 끈다.)
-              const isTransitioning =
-                transition !== null && transition.descendantIds.has(node.id);
+              const edgeTransition = transitions.find((t) =>
+                t.descendantIds.has(node.id),
+              );
+              const isTransitioning = edgeTransition !== undefined;
               let transitionOpacity = 1;
-              if (isTransitioning) {
-                if (transition!.direction === 'collapsing') {
+              if (edgeTransition) {
+                if (edgeTransition.direction === 'collapsing') {
                   transitionOpacity =
-                    1 - computeMergedAmount(node, transition!);
+                    1 - computeMergedAmount(node, edgeTransition);
                 } else {
                   transitionOpacity = Math.max(
                     0,
-                    (transition!.progress - EDGE_REVEAL_START) /
+                    (edgeTransition.progress - EDGE_REVEAL_START) /
                       (1 - EDGE_REVEAL_START),
                   );
                 }
@@ -1311,20 +1647,17 @@ export function Canvas() {
               );
             })}
 
-          {transition && (
-            <g filter={`url(#${GOO_FILTER_ID})`}>
-              {(() => {
-                const parent = nodes[transition.parentId];
-                if (!parent) return null;
-                const blobIds = [
-                  transition.parentId,
-                  ...transition.descendantIds,
-                ];
-                const activeDents =
-                  absorbImpact && absorbImpact.parentId === transition.parentId
-                    ? absorbImpact
-                    : null;
-                return blobIds.map((id) => {
+          {transitions.map((t) => {
+            const parent = nodes[t.parentId];
+            if (!parent) return null;
+            const blobIds = [t.parentId, ...t.descendantIds];
+            const activeDents =
+              absorbImpact && absorbImpact.parentId === t.parentId
+                ? absorbImpact
+                : null;
+            return (
+              <g key={`goo-group-${t.key}`} filter={`url(#${GOO_FILTER_ID})`}>
+                {blobIds.map((id) => {
                   const n = nodes[id];
                   if (!n) return null;
                   const pos = getRenderPosition(n);
@@ -1332,15 +1665,15 @@ export function Canvas() {
                     ((SIZE_LEVEL_DIAMETER[n.sizeLevel] * nodeSizeScale) / 2) *
                     GOO_SIZE_COMPENSATION;
                   const blobColor =
-                    getNodeProgress(n.id, nodes) === 100
+                    (progressMap[n.id] ?? 0) === 100
                       ? PROGRESS_ACCENT_COLOR[n.sizeLevel]
                       : n.fillColor;
 
-                  if (id === transition.parentId) {
+                  if (id === t.parentId) {
                     if (activeDents && activeDents.dents.length > 0) {
                       return (
                         <path
-                          key={`goo-${id}`}
+                          key={`goo-${t.key}-${id}`}
                           d={buildDentedCirclePath(
                             pos.x,
                             pos.y,
@@ -1354,7 +1687,7 @@ export function Canvas() {
                     }
                     return (
                       <circle
-                        key={`goo-${id}`}
+                        key={`goo-${t.key}-${id}`}
                         cx={pos.x}
                         cy={pos.y}
                         r={r}
@@ -1366,17 +1699,17 @@ export function Canvas() {
                   // 스트레치 없이 goo 필터 자체가 방울 뭉침을 만들도록 맡김 — 원 그대로 이동만 시킴.
                   return (
                     <circle
-                      key={`goo-${id}`}
+                      key={`goo-${t.key}-${id}`}
                       cx={pos.x}
                       cy={pos.y}
                       r={r}
                       fill={blobColor}
                     />
                   );
-                });
-              })()}
-            </g>
-          )}
+                })}
+              </g>
+            );
+          })}
 
           {(() => {
             function renderNode(node: RoadmapNode) {
@@ -1384,9 +1717,9 @@ export function Canvas() {
                 (SIZE_LEVEL_DIAMETER[node.sizeLevel] * nodeSizeScale) / 2;
               const hiddenCount = node.collapsed
                 ? countDescendants(node, nodes)
-                : 0;
+                : countFoldedHidden(node, nodes);
               const renderPos = getRenderPosition(node);
-              const isComplete = getNodeProgress(node.id, nodes) === 100;
+              const isComplete = (progressMap[node.id] ?? 0) === 100;
               const baseColor = resolveNodeRenderColor(
                 node.fillColor,
                 node.colorLevel,
@@ -1419,7 +1752,7 @@ export function Canvas() {
                   }
                   className="roadmap-node"
                 >
-                  {isActive && (
+                  {isActive && isAligned && node.childIds.length > 0 && (
                     <circle
                       r={radius + 5}
                       fill="none"
@@ -1458,7 +1791,7 @@ export function Canvas() {
                   )}
                   {(isHovered || alwaysShowProgress) &&
                     (() => {
-                      const progress = getNodeProgress(node.id, nodes);
+                      const progress = progressMap[node.id] ?? 0;
                       const gaugeR = radius;
                       const clipId = `gauge-clip-${node.id}`;
                       const fillTop = gaugeR - (progress / 100) * (gaugeR * 2);
@@ -1516,16 +1849,17 @@ export function Canvas() {
                       pointerEvents="none"
                     >
                       <circle
-                        r={7}
-                        fill="#e0a458"
-                        stroke="#1a1a1f"
+                        r={8.5}
+                        fill={HIDDEN_BADGE_COLOR}
+                        stroke={CANVAS_BACKGROUND_COLOR}
                         strokeWidth={1}
                       />
                       <text
                         textAnchor="middle"
                         dominantBaseline="central"
                         fontSize={9}
-                        fill="#1a1a1f"
+                        fontWeight={700}
+                        fill="#ffffff"
                       >
                         {hiddenCount}
                       </text>
@@ -1641,6 +1975,14 @@ export function Canvas() {
           x={contextMenu.x}
           y={contextMenu.y}
           canPaste={clipboard !== null}
+          showFold={
+            !!nodes[contextMenu.nodeId]?.parentId &&
+            !nodes[contextMenu.nodeId]?.folded
+          }
+          foldedChildren={(nodes[contextMenu.nodeId]?.childIds ?? [])
+            .map((id) => nodes[id])
+            .filter((n): n is RoadmapNode => !!n && !!n.folded)
+            .map((n) => ({ id: n.id, label: n.label }))}
           onCopy={() => copySubtree(contextMenu.nodeId)}
           onPaste={() => pasteClipboard()}
           onRename={() => {
@@ -1649,13 +1991,23 @@ export function Canvas() {
             setEditingNodeId(node.id);
             setEditingText(node.label);
           }}
-          onEdit={() => {
-            editPanelCheckpointedRef.current = false;
-            setEditPanel({
+          onEditColor={() => {
+            colorPopupCheckpointedRef.current = false;
+            setColorPopup({
               x: contextMenu.x,
               y: contextMenu.y,
               nodeId: contextMenu.nodeId,
             });
+          }}
+          onEdit={() => {
+            docPanelCheckpointedRef.current = false;
+            setDocPanelNodeId(contextMenu.nodeId);
+          }}
+          onFold={() => {
+            startFoldTransition(contextMenu.nodeId);
+          }}
+          onUnfold={(childId) => {
+            revealCascade([childId]);
           }}
           onDelete={() => {
             deleteNode(contextMenu.nodeId);
@@ -1666,23 +2018,48 @@ export function Canvas() {
           onClose={() => setContextMenu(null)}
         />
       )}
-      {editPanel &&
+      {colorPopup &&
         (() => {
-          const node = nodes[editPanel.nodeId];
+          const node = nodes[colorPopup.nodeId];
           if (!node) return null;
           return (
-            <NodeEditPanel
-              x={editPanel.x}
-              y={editPanel.y}
+            <NodeColorPopup
+              x={colorPopup.x}
+              y={colorPopup.y}
               node={node}
               onChange={(style) => {
-                if (!editPanelCheckpointedRef.current) {
+                if (!colorPopupCheckpointedRef.current) {
                   checkpoint();
-                  editPanelCheckpointedRef.current = true;
+                  colorPopupCheckpointedRef.current = true;
                 }
-                setNodeStyle(editPanel.nodeId, style);
+                setNodeStyle(colorPopup.nodeId, style);
               }}
-              onClose={() => setEditPanel(null)}
+              onClose={() => setColorPopup(null)}
+            />
+          );
+        })()}
+      {docPanelNodeId &&
+        (() => {
+          const node = nodes[docPanelNodeId];
+          if (!node) return null;
+          function ensureCheckpoint() {
+            if (!docPanelCheckpointedRef.current) {
+              checkpoint();
+              docPanelCheckpointedRef.current = true;
+            }
+          }
+          return (
+            <NodeDocumentPanel
+              node={node}
+              onChangeLabel={(label) => {
+                ensureCheckpoint();
+                setNodeLabel(docPanelNodeId, label);
+              }}
+              onChangeContent={(content) => {
+                ensureCheckpoint();
+                setNodeContent(docPanelNodeId, content);
+              }}
+              onClose={() => setDocPanelNodeId(null)}
             />
           );
         })()}

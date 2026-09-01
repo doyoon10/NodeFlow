@@ -6,8 +6,14 @@ import type {
   RoadmapState,
   SizeLevel,
 } from '../types/roadmap';
-import { SIZE_LEVEL_DIAMETER } from '../types/roadmap';
-import { useSettingsStore } from './settingsStore';
+import {
+  SIZE_LEVEL_DIAMETER,
+  getOrbitRadius,
+  getMinSeparation,
+  SIBLING_ARC_GAP,
+  forEachNearbyPair,
+} from '../types/roadmap';
+import { useSettingsStore, type NodeArrangement } from './settingsStore';
 
 /** 새 노드 추가 시 sizeLevel별 기본 색상 — 시드 데이터의 단계별 색 배합과 맞춤. */
 const NEW_NODE_STYLE: Record<
@@ -23,14 +29,182 @@ const NEW_NODE_STYLE: Record<
   3: { colorLevel: 5, fillColor: '#bcbcbc', borderColor: '#ffffff' },
 };
 
-/** 되돌리기/다시실행 한 단계에 저장하는 스냅샷. */
+/**
+ * 되돌리기/다시실행 한 단계에 저장하는 스냅샷. nodeArrangement도 같이 저장하는 이유는,
+ * "정렬" 모드 전환(alignAll)이 노드 위치를 부채꼴로 재배치하는 동시에 배치 모드도 바꾸는
+ * 하나의 사용자 동작이기 때문 — 위치만 되돌리고 모드는 그대로 'aligned'로 남으면, 되돌아간
+ * (정렬 배치용으로 설계되지 않은) 자유 배치 좌표가 정렬 모드의 클램프/겹침-회피 로직을 타면서
+ * 노드끼리 겹쳐 보이는 문제가 생긴다. 그래서 매 스냅샷에 그 시점의 배치 모드를 같이 남기고
+ * undo/redo 때 settingsStore에도 같이 반영한다.
+ */
 interface RoadmapSnapshot {
   nodes: Record<string, RoadmapNode>;
   rootIds: string[];
+  nodeArrangement: NodeArrangement;
 }
 
 /** 히스토리 스택 최대 길이 — 넘어가면 가장 오래된 항목부터 버림. */
 const MAX_HISTORY = 50;
+
+/** ancestorId가 nodeId의 조상(부모, 조부모, …)인지 — 자기 자신은 조상으로 치지 않는다. */
+function isAncestorOf(
+  ancestorId: string,
+  nodeId: string,
+  nodes: Record<string, RoadmapNode>,
+): boolean {
+  let current = nodes[nodeId];
+  while (current?.parentId) {
+    if (current.parentId === ancestorId) return true;
+    current = nodes[current.parentId];
+  }
+  return false;
+}
+
+/**
+ * "부모 범위 안으로(정확히 그 거리로) 당기기 ↔ 무관한 노드끼리 겹치거나 서로의 영역을
+ * 침범하면 밀어내기"를 여러 번 번갈아 적용해 정렬 배치를 해소한다. nodes를 제자리에서
+ * 수정한다. "정렬" 배치를 새로 계산할 때(alignAll)와, 지금 화면에 보이는 정렬 모양을 그대로
+ * 자유 배치 좌표로 확정할 때(freezeAligned) 둘 다 이 로직을 재사용한다. 렌더링 중 겹침
+ * 회피(Canvas.tsx의 alignedPositions)는 애니메이션 안정성 때문에 1패스로 제한되지만, 여기는
+ * 버튼 클릭 시 한 번만 실행되는 동작이라 여러 번 반복해도 괜찮다.
+ *
+ * 정렬 모드의 구조: 부모 노드 바깥에 "궤도" 원이 있고, 그 부모의 자식들은 전부 그 원 테두리에
+ * 고정된다(부모로부터의 거리는 항상 정확히 궤도 반지름 — 각도로만 움직임). 그리고 그 궤도
+ * 원이 감싸는 영역(부모의 "영역")에는 그 부모의 자손이 아닌 다른 어떤 노드도 들어올 수 없다.
+ */
+function resolveOverlaps(
+  nodes: Record<string, RoadmapNode>,
+  rootIds: string[],
+  nodeSizeScale: number,
+): void {
+  const bfsOrder: string[] = [];
+  const seen = new Set<string>();
+  const queue = [...rootIds];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const n = nodes[id];
+    if (!n) continue;
+    bfsOrder.push(id);
+    queue.push(...n.childIds);
+  }
+
+  function radiusOf(id: string): number {
+    return (SIZE_LEVEL_DIAMETER[nodes[id].sizeLevel] * nodeSizeScale) / 2;
+  }
+
+  /** 자식이 없으면 궤도 없음 = 0. 형제는 첫째 자식의 sizeLevel을 대표값으로 공유. */
+  function orbitRadiusOf(id: string): number {
+    const node = nodes[id];
+    if (node.childIds.length === 0) return 0;
+    const firstChild = nodes[node.childIds[0]];
+    if (!firstChild) return 0;
+    return getOrbitRadius(node.sizeLevel, firstChild.sizeLevel, nodeSizeScale);
+  }
+
+  /**
+   * "자손이 아니면 이 노드의 영역 안으로 못 들어온다"는 규칙은 다시 꺼서 항상 0(영역 없음)을
+   * 반환한다. 자식이 부모로부터 정확히 궤도 반지름에 고정되는 동작(clampPass, orbitRadiusOf)은
+   * 이 함수와 별개라 그대로 유지된다.
+   */
+  function territoryRadiusOf(_id: string): number {
+    return 0;
+  }
+
+  /** 모든 자식을 부모 궤도 반지름에 정확히 고정(각도는 유지한 채 반지름만 스냅). */
+  function clampPass(): void {
+    for (const id of bfsOrder) {
+      const node = nodes[id];
+      if (!node.parentId) continue;
+      const parent = nodes[node.parentId];
+      if (!parent) continue;
+
+      const orbit = orbitRadiusOf(parent.id);
+
+      const dx = node.position.x - parent.position.x;
+      const dy = node.position.y - parent.position.y;
+      const dist = Math.hypot(dx, dy);
+
+      const scale = dist < 0.001 ? 0 : orbit / dist;
+      nodes[id] = {
+        ...node,
+        position:
+          dist < 0.001
+            ? { x: parent.position.x + orbit, y: parent.position.y }
+            : {
+                x: parent.position.x + dx * scale,
+                y: parent.position.y + dy * scale,
+              },
+      };
+    }
+  }
+
+  // 겹침 검사를 O(n²) 전체 쌍 대신 격자로 가까운 쌍만 보게 걸러서(forEachNearbyPair), 노드
+  // 수가 1000개 안팎으로 늘어나도 정렬 배치가 느려지지 않게 한다. 지금 쓰이는 최소 거리
+  // 공식들의 최댓값보다 넉넉히 크게 잡아야 실제로 겹칠 수 있는 쌍을 놓치지 않는다.
+  const COLLISION_CELL_SIZE = 400;
+
+  /**
+   * 조상-자손 관계가 아닌 노드 쌍끼리만, 서로 겹치거나 영역을 침범하면 밀어낸다 —
+   * 부모-자식 사이는 clampPass가 이미 정확한 궤도 거리로 고정하므로 여기서 손대면 안 된다.
+   */
+  function pushUntilStable(): boolean {
+    let movedAny = false;
+    for (let iteration = 0; iteration < 40; iteration++) {
+      let moved = false;
+      forEachNearbyPair(
+        bfsOrder,
+        (id) => nodes[id].position,
+        COLLISION_CELL_SIZE,
+        (idA, idB) => {
+          if (isAncestorOf(idA, idB, nodes) || isAncestorOf(idB, idA, nodes)) return;
+
+          const a = nodes[idA];
+          const b = nodes[idB];
+          const minDist = getMinSeparation(
+            radiusOf(idA),
+            territoryRadiusOf(idA),
+            radiusOf(idB),
+            territoryRadiusOf(idB),
+            a.parentId && a.parentId === b.parentId ? SIBLING_ARC_GAP : undefined,
+          );
+          const dx = b.position.x - a.position.x;
+          const dy = b.position.y - a.position.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist >= minDist) return;
+
+          moved = true;
+          movedAny = true;
+          const ux = dist < 0.001 ? 1 : dx / dist;
+          const uy = dist < 0.001 ? 0 : dy / dist;
+          const push = (minDist - dist) / 2;
+          nodes[idA] = {
+            ...a,
+            position: { x: a.position.x - ux * push, y: a.position.y - uy * push },
+          };
+          nodes[idB] = {
+            ...b,
+            position: { x: b.position.x + ux * push, y: b.position.y + uy * push },
+          };
+        },
+      );
+      if (!moved) break;
+    }
+    return movedAny;
+  }
+
+  // 클램프(부모 궤도에 고정) ↔ 밀어내기(겹치거나 영역 침범하면 벌리기)를 매 스텝 번갈아 하면,
+  // 서로가 서로를 계속 무효화시켜(밀어내면 궤도를 벗어나 다시 당겨지고, 당기면 다시 겹쳐서
+  // 또 밀어내는 식) 진동하며 잘 수렴하지 않는다. 그래서 "밀어내기는 안정될 때까지 충분히
+  // 반복 → 그 다음에 클램프 한 번"을 큰 사이클로 여러 번 도는 구조로 바꿔서, 밀어내기가 매번
+  // 정착할 시간을 충분히 준 뒤에만 클램프가 개입하게 한다.
+  for (let cycle = 0; cycle < 8; cycle++) {
+    clampPass();
+    const moved = pushUntilStable();
+    if (!moved) break;
+  }
+}
 
 /** 실제 변경이 일어나기 직전 상태를 히스토리에 쌓고 future(다시실행)는 비움. */
 function pushHistory(state: {
@@ -41,6 +215,7 @@ function pushHistory(state: {
   const snapshot: RoadmapSnapshot = {
     nodes: state.nodes,
     rootIds: state.rootIds,
+    nodeArrangement: useSettingsStore.getState().nodeArrangement,
   };
   return { past: [...state.past, snapshot].slice(-MAX_HISTORY), future: [] };
 }
@@ -57,6 +232,20 @@ interface RoadmapStore extends RoadmapState {
    * 호출하는 쪽이 시작 전에 checkpoint()를 한 번 찍어야 함.
    */
   setNodeCollapsed: (id: string, collapsed: boolean) => void;
+  /**
+   * 개별 접기: 이 노드(와 하위 트리 전체)를 부모 안으로 접어 숨김. 부모의 다른 자식(형제)에는
+   * 영향 없음 — collapsed(자기 자식들을 숨김)와 달리 이 노드 자신이 사라짐. 루트 노드는 부모가
+   * 없으므로 대상이 될 수 없음.
+   */
+  foldNode: (id: string) => void;
+  /** foldNode로 접힌 노드를 다시 펼침. */
+  unfoldNode: (id: string) => void;
+  /**
+   * 히스토리를 쌓지 않고 노드 하나의 folded만 바꿈 — 중첩된 개별 접기를 한 번에 이어서 펼칠 때
+   * 단계마다 되돌리기 스택이 쌓이지 않게 하기 위해 씀. 호출하는 쪽이 시작 전에 checkpoint()를
+   * 한 번 찍어야 함.
+   */
+  setNodeFolded: (id: string, folded: boolean) => void;
   /** 자식이 없는(리프) 노드의 완료 여부 토글 — sizeLevel과 무관하게 자식이 없으면 리프로 취급. */
   toggleCompleted: (id: string) => void;
   /** 노드 라벨(이름) 수정. */
@@ -69,8 +258,17 @@ interface RoadmapStore extends RoadmapState {
     id: string,
     style: Partial<Pick<RoadmapNode, 'fillColor' | 'colorLevel'>>,
   ) => void;
-  /** 항상 독립된 새 루트 노드를 추가. 새로 만들어진 노드의 id를 반환. */
-  addNode: (sizeLevel: SizeLevel) => string;
+  /**
+   * 노드 편집 사이드바에서 문서(마크다운) 내용을 수정 — 히스토리를 쌓지 않으므로(타이핑마다
+   * 대응) 호출하는 쪽이 편집 세션 시작 시 checkpoint()를 한 번 찍어야 함.
+   */
+  setNodeContent: (id: string, content: string) => void;
+  /**
+   * 항상 독립된 새 루트 노드를 추가. 새로 만들어진 노드의 id를 반환.
+   * position을 넘기면 그 좌표(보통 현재 화면 중앙의 월드 좌표)에 만들고, 안 넘기면
+   * 기존 루트들 평균 위치 주변에 각도를 틀어가며 배치하는 예전 방식으로 대체한다.
+   */
+  addNode: (sizeLevel: SizeLevel, position?: Position) => string;
   /** 노드와 그 하위 트리 전체를 삭제(부모의 childIds/rootIds에서도 제거). */
   deleteNode: (id: string) => void;
   /** 두 노드를 부모-자식으로 편입. sizeLevel이 더 큰 쪽이 항상 부모가 됨. */
@@ -84,6 +282,8 @@ interface RoadmapStore extends RoadmapState {
   pasteClipboard: () => void;
   /** "정렬" 배치 모드로 전환할 때, 모든 노드를 부모 주위에 부채꼴로 즉시 재배치. */
   alignAll: (nodeSizeScale: number) => void;
+  /** "정렬"에서 "자유"로 전환할 때, 화면에 보이던 정렬 모양을 그대로 저장 좌표로 확정. */
+  freezeAligned: (nodeSizeScale: number) => void;
 
   /** 되돌리기/다시실행 스택. */
   past: RoadmapSnapshot[];
@@ -281,6 +481,32 @@ export const useRoadmapStore = create<RoadmapStore>()(
             nodes: { ...state.nodes, [id]: { ...node, collapsed } },
           };
         }),
+      foldNode: (id) =>
+        set((state) => {
+          const node = state.nodes[id];
+          if (!node || !node.parentId || node.folded) return state;
+          return {
+            ...pushHistory(state),
+            nodes: { ...state.nodes, [id]: { ...node, folded: true } },
+          };
+        }),
+      unfoldNode: (id) =>
+        set((state) => {
+          const node = state.nodes[id];
+          if (!node || !node.folded) return state;
+          return {
+            ...pushHistory(state),
+            nodes: { ...state.nodes, [id]: { ...node, folded: false } },
+          };
+        }),
+      setNodeFolded: (id, folded) =>
+        set((state) => {
+          const node = state.nodes[id];
+          if (!node || node.folded === folded) return state;
+          return {
+            nodes: { ...state.nodes, [id]: { ...node, folded } },
+          };
+        }),
       toggleCompleted: (id) =>
         set((state) => {
           const node = state.nodes[id];
@@ -312,30 +538,44 @@ export const useRoadmapStore = create<RoadmapStore>()(
             nodes: { ...state.nodes, [id]: { ...node, ...style } },
           };
         }),
-      addNode: (sizeLevel) => {
+      // 문서 텍스트도 색상 피커와 같은 이유로(타이핑마다 히스토리가 쌓이면 안 됨) 히스토리를
+      // 안 쌓음 — 사이드바를 여는 쪽에서 편집 세션 시작 시 checkpoint()를 찍는다.
+      setNodeContent: (id, content) =>
+        set((state) => {
+          const node = state.nodes[id];
+          if (!node) return state;
+          return {
+            nodes: { ...state.nodes, [id]: { ...node, content } },
+          };
+        }),
+      addNode: (sizeLevel, position) => {
         const id = crypto.randomUUID();
         set((state) => {
-          // 기존 루트들 평균 위치 주변에, 루트 개수만큼 각도를 틀어가며 겹치지 않게 배치.
-          const rootCount = state.rootIds.length;
-          const avg = state.rootIds.reduce(
-            (acc, rootId) => {
-              const n = state.nodes[rootId];
-              return n
-                ? { x: acc.x + n.position.x, y: acc.y + n.position.y }
-                : acc;
-            },
-            { x: 0, y: 0 },
-          );
-          const base =
-            rootCount > 0
-              ? { x: avg.x / rootCount, y: avg.y / rootCount }
-              : { x: 420, y: 300 };
-          const angle = rootCount * 0.9;
-          const radius = 220;
-          const position = {
-            x: base.x + Math.cos(angle) * radius,
-            y: base.y + Math.sin(angle) * radius,
-          };
+          // position이 안 넘어오면(예: 뷰포트 정보가 없는 호출) 기존 루트들 평균 위치 주변에,
+          // 루트 개수만큼 각도를 틀어가며 겹치지 않게 배치하던 예전 방식으로 대체.
+          let resolvedPosition = position;
+          if (!resolvedPosition) {
+            const rootCount = state.rootIds.length;
+            const avg = state.rootIds.reduce(
+              (acc, rootId) => {
+                const n = state.nodes[rootId];
+                return n
+                  ? { x: acc.x + n.position.x, y: acc.y + n.position.y }
+                  : acc;
+              },
+              { x: 0, y: 0 },
+            );
+            const base =
+              rootCount > 0
+                ? { x: avg.x / rootCount, y: avg.y / rootCount }
+                : { x: 420, y: 300 };
+            const angle = rootCount * 0.9;
+            const radius = 220;
+            resolvedPosition = {
+              x: base.x + Math.cos(angle) * radius,
+              y: base.y + Math.sin(angle) * radius,
+            };
+          }
 
           const style = NEW_NODE_STYLE[sizeLevel];
           const newNode: RoadmapNode = {
@@ -346,7 +586,7 @@ export const useRoadmapStore = create<RoadmapStore>()(
             colorLevel: style.colorLevel,
             fillColor: style.fillColor,
             borderColor: style.borderColor,
-            position,
+            position: resolvedPosition,
             parentId: null,
             childIds: [],
             collapsed: false,
@@ -536,7 +776,6 @@ export const useRoadmapStore = create<RoadmapStore>()(
         }),
       alignAll: (nodeSizeScale) =>
         set((state) => {
-          const ARRANGE_GAP = 40;
           const nodes = { ...state.nodes };
 
           // 각 노드가 물려받은 각도 구간(sector) 안에서만 자식을 부채꼴로 펼쳐서,
@@ -556,29 +795,61 @@ export const useRoadmapStore = create<RoadmapStore>()(
               .filter((child): child is RoadmapNode => !!child);
             if (children.length === 0) return;
 
-            const parentRadius =
-              (SIZE_LEVEL_DIAMETER[node.sizeLevel] * nodeSizeScale) / 2;
-            const childRadius =
-              (SIZE_LEVEL_DIAMETER[children[0].sizeLevel] * nodeSizeScale) / 2;
-            const orbit = parentRadius + childRadius + ARRANGE_GAP;
-
+            const orbit = getOrbitRadius(
+              node.sizeLevel,
+              children[0].sizeLevel,
+              nodeSizeScale,
+            );
             const span = endAngle - startAngle;
-            const step = span / children.length;
 
-            children.forEach((child, i) => {
-              const childStart = startAngle + step * i;
-              const childEnd = childStart + step;
-              const angle = (childStart + childEnd) / 2;
-              place(
-                child.id,
-                {
-                  x: pos.x + orbit * Math.cos(angle),
-                  y: pos.y + orbit * Math.sin(angle),
-                },
-                childStart,
-                childEnd,
-              );
+            // 부모가 물려준 구간을 억지로 다 채우지 않고, 형제마다 실제로 필요한 각도
+            // 폭(자기 지름 + SIBLING_ARC_GAP만큼의 원주 여유)만 차지하도록 촘촘하게 모아서
+            // 구간 중앙에 배치 — 형제가 많아서 이 촘촘한 폭이 물려받은 구간보다 커지면
+            // (사촌 구간을 침범하게 되므로) 예전처럼 구간을 균등하게 나누는 방식으로 돌아간다.
+            const gapAngle = orbit > 0 ? SIBLING_ARC_GAP / orbit : 0;
+            const widths = children.map((child) => {
+              const childRadius =
+                (SIZE_LEVEL_DIAMETER[child.sizeLevel] * nodeSizeScale) / 2;
+              return orbit > 0 ? (childRadius * 2) / orbit : 0;
             });
+            const tightWidth =
+              widths.reduce((sum, w) => sum + w, 0) + gapAngle * (children.length - 1);
+
+            if (tightWidth < span) {
+              let angle = (startAngle + endAngle) / 2 - tightWidth / 2;
+              children.forEach((child, i) => {
+                const childStart = angle;
+                angle += widths[i];
+                const childEnd = angle;
+                const childAngle = (childStart + childEnd) / 2;
+                place(
+                  child.id,
+                  {
+                    x: pos.x + orbit * Math.cos(childAngle),
+                    y: pos.y + orbit * Math.sin(childAngle),
+                  },
+                  childStart,
+                  childEnd,
+                );
+                angle += gapAngle;
+              });
+            } else {
+              const step = span / children.length;
+              children.forEach((child, i) => {
+                const childStart = startAngle + step * i;
+                const childEnd = childStart + step;
+                const angle = (childStart + childEnd) / 2;
+                place(
+                  child.id,
+                  {
+                    x: pos.x + orbit * Math.cos(angle),
+                    y: pos.y + orbit * Math.sin(angle),
+                  },
+                  childStart,
+                  childEnd,
+                );
+              });
+            }
           }
 
           for (const rootId of state.rootIds) {
@@ -586,6 +857,21 @@ export const useRoadmapStore = create<RoadmapStore>()(
             if (node) place(rootId, node.position, -Math.PI, Math.PI);
           }
 
+          // place()는 각 부모 기준 형제끼리만 부채꼴 각도를 나눠 겹치지 않게 하므로, 서로 다른
+          // 부모 아래 있는 "사촌" 노드끼리는(인접한 가지가 촘촘하거나 깊이가 다르면) 여전히
+          // 겹칠 수 있다. 그래서 전체 노드 쌍을 대상으로 겹침 해소를 한 번 더 적용해 수렴시킨다.
+          resolveOverlaps(nodes, state.rootIds, nodeSizeScale);
+
+          return { ...pushHistory(state), nodes };
+        }),
+      // "정렬" 모드에서 화면에 보이던 모양(부모 범위 클램프 + 겹침 회피가 적용된 표시 좌표)을
+      // 그대로 자유 배치의 실제 저장 좌표로 확정한다 — 이걸 안 하고 모드 플래그만 바꾸면, 정렬
+      // 모드에서 화면에만 반영되고 store에는 반영 안 된 클램프/밀어내기 차이만큼 자유 모드로
+      // 전환하는 순간 배치가 눈에 띄게 흐트러져 보인다.
+      freezeAligned: (nodeSizeScale) =>
+        set((state) => {
+          const nodes = { ...state.nodes };
+          resolveOverlaps(nodes, state.rootIds, nodeSizeScale);
           return { ...pushHistory(state), nodes };
         }),
       checkpoint: () => set((state) => pushHistory(state)),
@@ -593,11 +879,17 @@ export const useRoadmapStore = create<RoadmapStore>()(
         set((state) => {
           if (state.past.length === 0) return state;
           const previous = state.past[state.past.length - 1];
+          const currentArrangement = useSettingsStore.getState().nodeArrangement;
+          useSettingsStore.getState().setNodeArrangement(previous.nodeArrangement);
           return {
             past: state.past.slice(0, -1),
             future: [
               ...state.future,
-              { nodes: state.nodes, rootIds: state.rootIds },
+              {
+                nodes: state.nodes,
+                rootIds: state.rootIds,
+                nodeArrangement: currentArrangement,
+              },
             ],
             nodes: previous.nodes,
             rootIds: previous.rootIds,
@@ -607,11 +899,17 @@ export const useRoadmapStore = create<RoadmapStore>()(
         set((state) => {
           if (state.future.length === 0) return state;
           const next = state.future[state.future.length - 1];
+          const currentArrangement = useSettingsStore.getState().nodeArrangement;
+          useSettingsStore.getState().setNodeArrangement(next.nodeArrangement);
           return {
             future: state.future.slice(0, -1),
             past: [
               ...state.past,
-              { nodes: state.nodes, rootIds: state.rootIds },
+              {
+                nodes: state.nodes,
+                rootIds: state.rootIds,
+                nodeArrangement: currentArrangement,
+              },
             ],
             nodes: next.nodes,
             rootIds: next.rootIds,

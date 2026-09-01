@@ -482,11 +482,24 @@
   background: var(--border-soft);
 }
 
-/* ---------- 노드 편집 패널 (컨텍스트 메뉴의 "편집") ---------- */
+.context-menu-sublist {
+  display: flex;
+  flex-direction: column;
+  padding-left: 10px;
+  border-left: 1px solid var(--border-soft);
+  margin: 2px 0 2px 12px;
+}
 
-.node-edit-panel {
+.context-menu-subitem {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ---------- 노드 색상 팝업 (컨텍스트 메뉴의 "색상") ---------- */
+
+.node-color-popup {
   position: fixed;
-  width: 220px;
+  width: 200px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -498,6 +511,74 @@
   z-index: 30;
 }
 
+.node-color-level-input {
+  width: 52px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 3px 6px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+}
+
+.node-color-level-input:focus {
+  outline: none;
+  border-color: var(--border-tab);
+}
+
+/* ---------- 노드 문서 사이드바 (컨텍스트 메뉴의 "편집") ---------- */
+
+.doc-panel {
+  position: fixed;
+  top: 40px;
+  right: 0;
+  bottom: 0;
+  width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  background: var(--bg-sidebar);
+  border-left: 1px solid var(--border-soft);
+  box-shadow: -4px 0 16px rgba(0, 0, 0, 0.35);
+  z-index: 30;
+}
+
+.doc-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.doc-panel-title {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: none;
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 600;
+  font-family: var(--font-ui);
+  padding: 4px 0;
+}
+
+.doc-panel-title:focus {
+  outline: none;
+}
+
+.doc-panel-title::placeholder {
+  color: var(--text-muted);
+}
+
+.doc-panel-style-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
 .node-edit-color-input {
   width: 32px;
   height: 24px;
@@ -506,6 +587,78 @@
   border: 1px solid var(--border-soft);
   border-radius: 4px;
   cursor: pointer;
+}
+
+.doc-panel-tabs {
+  display: flex;
+  gap: 6px;
+}
+
+.doc-panel-textarea {
+  flex: 1;
+  min-height: 0;
+  resize: none;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  padding: 12px;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.doc-panel-textarea:focus {
+  outline: none;
+  border-color: var(--border-tab);
+}
+
+.doc-panel-preview {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  padding: 12px 16px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.doc-panel-preview :first-child {
+  margin-top: 0;
+}
+
+.doc-panel-preview h1,
+.doc-panel-preview h2,
+.doc-panel-preview h3 {
+  margin: 12px 0 6px;
+  line-height: 1.3;
+}
+
+.doc-panel-preview h1 {
+  font-size: 20px;
+}
+
+.doc-panel-preview h2 {
+  font-size: 17px;
+}
+
+.doc-panel-preview h3 {
+  font-size: 15px;
+}
+
+.doc-panel-preview p {
+  margin: 0 0 10px;
+}
+
+.doc-panel-preview ul {
+  margin: 0 0 10px;
+  padding-left: 20px;
+}
+
+.doc-panel-preview-empty {
+  color: var(--text-muted);
 }
 
 /* ---------- 노드 추가 크기 선택 팝업 (+ 버튼 위에서 펼쳐짐) ---------- */
