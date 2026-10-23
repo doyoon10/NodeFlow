@@ -16,6 +16,7 @@ function App() {
   const connectMode = useSettingsStore((s) => s.connectMode);
   const setConnectMode = useSettingsStore((s) => s.setConnectMode);
   const addNode = useRoadmapStore((s) => s.addNode);
+  const activePageId = useRoadmapStore((s) => s.activePageId);
   const canvasAreaRef = useRef<HTMLDivElement>(null);
 
   // 새 노드는 트리 구조상 위치가 아니라 "지금 보고 있는 화면 중앙"에 생기게 한다 —
@@ -40,9 +41,11 @@ function App() {
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
       />
       <div className="app-body">
-        <Sidebar panelOpen={sidebarOpen} />
+        {sidebarOpen && <Sidebar />}
         <div className="canvas-area" ref={canvasAreaRef}>
-          <Canvas />
+          {/* 페이지가 바뀌면 Canvas를 새로 만들어서, 선택/편집 중이던 노드나 재생 중이던
+              애니메이션 같은 이전 페이지의 화면 상태가 새 페이지로 딸려오지 않게 한다. */}
+          <Canvas key={activePageId} />
           <CanvasToolbar />
           <div className="bottom-toolbar">
             <AddNodeButton onAdd={handleAddNode} />

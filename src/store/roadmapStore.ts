@@ -14,6 +14,7 @@ import {
   forEachNearbyPair,
 } from '../types/roadmap';
 import { useSettingsStore, type NodeArrangement } from './settingsStore';
+import { useViewportStore } from './viewportStore';
 
 /** 새 노드 추가 시 sizeLevel별 기본 색상 — 시드 데이터의 단계별 색 배합과 맞춤. */
 const NEW_NODE_STYLE: Record<
@@ -45,6 +46,117 @@ interface RoadmapSnapshot {
 
 /** 히스토리 스택 최대 길이 — 넘어가면 가장 오래된 항목부터 버림. */
 const MAX_HISTORY = 50;
+
+/** 사이드바에 나열되는 페이지 하나 — 노드 데이터는 여기 말고 따로 둔다(아래 PageData). */
+export interface RoadmapPage {
+  id: string;
+  title: string;
+  /** 사이드바 트리에서 이 페이지를 품고 있는 상위 페이지. 최상위 페이지는 null. */
+  parentId: string | null;
+}
+
+interface PageData {
+  nodes: Record<string, RoadmapNode>;
+  rootIds: string[];
+}
+
+/** 페이지를 떠났다 돌아왔을 때 그대로 되살릴, 그 페이지만의 되돌리기 스택과 화면 위치. */
+interface PageSession {
+  past: RoadmapSnapshot[];
+  future: RoadmapSnapshot[];
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+const FIRST_PAGE_ID = 'default';
+const NEW_PAGE_TITLE = '새 페이지';
+
+/** "새 페이지", "새 페이지 2", … 중 아직 안 쓰인 가장 앞 번호의 이름. */
+function nextPageTitle(pages: RoadmapPage[]): string {
+  const used = new Set(pages.map((page) => page.title));
+  if (!used.has(NEW_PAGE_TITLE)) return NEW_PAGE_TITLE;
+  let n = 2;
+  while (used.has(`${NEW_PAGE_TITLE} ${n}`)) n++;
+  return `${NEW_PAGE_TITLE} ${n}`;
+}
+
+/** rootId 페이지와 그 아래 하위 페이지 전부(몇 단계든)의 id. */
+function collectPageSubtreeIds(pages: RoadmapPage[], rootId: string): Set<string> {
+  const ids = new Set([rootId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const page of pages) {
+      if (page.parentId && ids.has(page.parentId) && !ids.has(page.id)) {
+        ids.add(page.id);
+        grew = true;
+      }
+    }
+  }
+  return ids;
+}
+
+/** 지금 열려 있는 페이지의 노드/히스토리/화면 위치를 보관함으로 옮겨 담는다(다른 페이지로 넘어가기 직전에). */
+function stashActivePage(state: {
+  activePageId: string;
+  nodes: Record<string, RoadmapNode>;
+  rootIds: string[];
+  past: RoadmapSnapshot[];
+  future: RoadmapSnapshot[];
+  inactivePages: Record<string, PageData>;
+  pageSessions: Record<string, PageSession>;
+}): {
+  inactivePages: Record<string, PageData>;
+  pageSessions: Record<string, PageSession>;
+} {
+  const { zoom, panX, panY } = useViewportStore.getState();
+  return {
+    inactivePages: {
+      ...state.inactivePages,
+      [state.activePageId]: { nodes: state.nodes, rootIds: state.rootIds },
+    },
+    pageSessions: {
+      ...state.pageSessions,
+      [state.activePageId]: {
+        past: state.past,
+        future: state.future,
+        zoom,
+        panX,
+        panY,
+      },
+    },
+  };
+}
+
+/**
+ * 보관함에 있던 페이지를 꺼내 열려 있는 페이지로 만든다 — 열려 있는 페이지는 nodes/rootIds가
+ * 곧 원본이므로 보관함에서는 빼서, 같은 데이터가 두 군데 따로 놀지 않게 한다.
+ */
+function activatePage(
+  id: string,
+  inactivePages: Record<string, PageData>,
+  pageSessions: Record<string, PageSession>,
+) {
+  const data = inactivePages[id] ?? { nodes: {}, rootIds: [] };
+  const session = pageSessions[id];
+  const restPages = { ...inactivePages };
+  delete restPages[id];
+  const restSessions = { ...pageSessions };
+  delete restSessions[id];
+  useViewportStore
+    .getState()
+    .setViewport(session?.zoom ?? 1, session?.panX ?? 0, session?.panY ?? 0);
+  return {
+    activePageId: id,
+    nodes: data.nodes,
+    rootIds: data.rootIds,
+    past: session?.past ?? [],
+    future: session?.future ?? [],
+    inactivePages: restPages,
+    pageSessions: restSessions,
+  };
+}
 
 /** ancestorId가 nodeId의 조상(부모, 조부모, …)인지 — 자기 자신은 조상으로 치지 않는다. */
 function isAncestorOf(
@@ -221,11 +333,39 @@ function pushHistory(state: {
 }
 
 interface RoadmapStore extends RoadmapState {
+  /**
+   * 사이드바에 보이는 전체 페이지 목록(같은 상위 페이지를 가진 것끼리는 이 배열 순서대로 나열).
+   * nodes/rootIds는 항상 이 중 activePageId 페이지의 데이터다.
+   */
+  pages: RoadmapPage[];
+  /** 타이틀바에 탭으로 열려 있는 페이지 id(탭 순서). activePageId는 항상 이 안에 있다. */
+  openPageIds: string[];
+  activePageId: string;
+  /** 지금 열려 있지 않은 페이지들의 노드 데이터. */
+  inactivePages: Record<string, PageData>;
+  /** 열려 있지 않은 페이지들의 되돌리기 스택/화면 위치 — 새로고침하면 사라져도 되는 값이라 저장하지 않음. */
+  pageSessions: Record<string, PageSession>;
+  /** 빈 페이지를 (parentId가 있으면 그 페이지의 하위 페이지로) 추가하고 바로 새 탭으로 엶. */
+  addPage: (parentId?: string | null) => void;
+  /** 페이지를 화면에 띄움 — 탭으로 안 열려 있었으면 탭도 새로 추가. */
+  openPage: (id: string) => void;
+  /** 탭 이름 변경 — 앞뒤 공백은 떼고, 비어 있으면 원래 이름을 그대로 둠. */
+  renamePage: (id: string, title: string) => void;
+  /** 탭만 닫음 — 페이지와 그 내용은 사이드바에 그대로 남는다. 마지막 남은 탭은 닫지 않음. */
+  closeTab: (id: string) => void;
+  /**
+   * 페이지와 그 하위 페이지 전부를 내용째로 삭제 — 되돌릴 수 없다. 남는 페이지가 하나도 없게
+   * 되면 빈 페이지를 하나 새로 만들어 둔다.
+   */
+  deletePage: (id: string) => void;
   /** 노드를 옮기면 하위 트리 전체가 부모와 완전히 고정된 대형으로(dx, dy 그대로) 같이 이동. */
   moveNode: (id: string, x: number, y: number) => void;
   toggleCollapsed: (id: string) => void;
-  /** 자식이 있는 노드 전부를 한 번에 접거나(true) 펼침(false). */
-  setAllCollapsed: (collapsed: boolean) => void;
+  /**
+   * 자식이 있는 노드 전부를 한 번에 접거나(true) 펼침(false). history: false를 주면 히스토리를
+   * 쌓지 않음 — "모두 접기" 애니메이션처럼 시작할 때 이미 checkpoint()를 찍어둔 경우에 씀.
+   */
+  setAllCollapsed: (collapsed: boolean, options?: { history?: boolean }) => void;
   /**
    * 히스토리를 쌓지 않고 노드 하나의 collapsed만 바꿈 — "모두 펼치기"처럼 여러 노드를
    * 순차 애니메이션으로 이어붙일 때, 단계마다 되돌리기 스택이 쌓이지 않게 하기 위해 씀.
@@ -391,12 +531,116 @@ function createSeedNodes(): Record<string, RoadmapNode> {
 
 export const useRoadmapStore = create<RoadmapStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       nodes: createSeedNodes(),
       rootIds: ['root'],
       clipboard: null,
       past: [],
       future: [],
+      pages: [{ id: FIRST_PAGE_ID, title: '개발 로드맵', parentId: null }],
+      openPageIds: [FIRST_PAGE_ID],
+      activePageId: FIRST_PAGE_ID,
+      inactivePages: {},
+      pageSessions: {},
+      addPage: (parentId = null) => {
+        const state = get();
+        const id = crypto.randomUUID();
+        const parentExists = state.pages.some((page) => page.id === parentId);
+        set({
+          ...stashActivePage(state),
+          pages: [
+            ...state.pages,
+            {
+              id,
+              title: nextPageTitle(state.pages),
+              parentId: parentExists ? parentId : null,
+            },
+          ],
+          openPageIds: [...state.openPageIds, id],
+          activePageId: id,
+          nodes: {},
+          rootIds: [],
+          past: [],
+          future: [],
+        });
+        useViewportStore.getState().setViewport(1, 0, 0);
+      },
+      openPage: (id) => {
+        const state = get();
+        if (id === state.activePageId) return;
+        if (!state.pages.some((page) => page.id === id)) return;
+        const stashed = stashActivePage(state);
+        set({
+          openPageIds: state.openPageIds.includes(id)
+            ? state.openPageIds
+            : [...state.openPageIds, id],
+          ...activatePage(id, stashed.inactivePages, stashed.pageSessions),
+        });
+      },
+      renamePage: (id, title) =>
+        set((state) => {
+          const trimmed = title.trim();
+          if (!trimmed) return state;
+          return {
+            pages: state.pages.map((page) =>
+              page.id === id ? { ...page, title: trimmed } : page,
+            ),
+          };
+        }),
+      closeTab: (id) => {
+        const state = get();
+        const index = state.openPageIds.indexOf(id);
+        if (index === -1 || state.openPageIds.length <= 1) return;
+        const openPageIds = state.openPageIds.filter((openId) => openId !== id);
+        if (id !== state.activePageId) {
+          set({ openPageIds });
+          return;
+        }
+        // 보고 있던 탭을 닫으면 그 자리로 당겨진 오른쪽 탭(맨 끝이었으면 왼쪽 탭)으로 넘어감.
+        // 페이지 자체는 남으므로, 내용을 보관함으로 옮겨 담은 뒤에 넘어간다.
+        const stashed = stashActivePage(state);
+        const nextId = openPageIds[index] ?? openPageIds[index - 1];
+        set({
+          openPageIds,
+          ...activatePage(nextId, stashed.inactivePages, stashed.pageSessions),
+        });
+      },
+      deletePage: (id) => {
+        const state = get();
+        if (!state.pages.some((page) => page.id === id)) return;
+        const removed = collectPageSubtreeIds(state.pages, id);
+        let pages = state.pages.filter((page) => !removed.has(page.id));
+        let openPageIds = state.openPageIds.filter((openId) => !removed.has(openId));
+        const inactivePages = { ...state.inactivePages };
+        const pageSessions = { ...state.pageSessions };
+        for (const removedId of removed) {
+          delete inactivePages[removedId];
+          delete pageSessions[removedId];
+        }
+        if (!removed.has(state.activePageId)) {
+          set({ pages, openPageIds, inactivePages, pageSessions });
+          return;
+        }
+
+        // 보고 있던 페이지가 지워졌으면 다른 페이지로 넘어가야 한다 — 닫힌 탭 바로 오른쪽에
+        // 열려 있던 탭, 없으면 왼쪽 탭, 열린 탭이 하나도 안 남았으면 남은 페이지 중 맨 앞.
+        const activeIndex = state.openPageIds.indexOf(state.activePageId);
+        const survives = (openId: string) => !removed.has(openId);
+        let nextId =
+          state.openPageIds.slice(activeIndex + 1).find(survives) ??
+          state.openPageIds.slice(0, activeIndex).reverse().find(survives) ??
+          pages[0]?.id;
+        if (!nextId) {
+          nextId = crypto.randomUUID();
+          pages = [{ id: nextId, title: NEW_PAGE_TITLE, parentId: null }];
+        }
+        if (!openPageIds.includes(nextId)) openPageIds = [...openPageIds, nextId];
+        set({
+          pages,
+          openPageIds,
+          ...activatePage(nextId, inactivePages, pageSessions),
+        });
+      },
       moveNode: (id, x, y) =>
         set((state) => {
           const node = state.nodes[id];
@@ -459,7 +703,7 @@ export const useRoadmapStore = create<RoadmapStore>()(
             },
           };
         }),
-      setAllCollapsed: (collapsed) =>
+      setAllCollapsed: (collapsed, options) =>
         set((state) => {
           const nodes = { ...state.nodes };
           let changed = false;
@@ -471,6 +715,7 @@ export const useRoadmapStore = create<RoadmapStore>()(
             }
           }
           if (!changed) return state;
+          if (options?.history === false) return { nodes };
           return { ...pushHistory(state), nodes };
         }),
       setNodeCollapsed: (id, collapsed) =>
@@ -918,7 +1163,32 @@ export const useRoadmapStore = create<RoadmapStore>()(
     }),
     {
       name: 'ripple-roadmap',
-      partialize: (state) => ({ nodes: state.nodes, rootIds: state.rootIds }),
+      partialize: (state) => ({
+        nodes: state.nodes,
+        rootIds: state.rootIds,
+        pages: state.pages,
+        openPageIds: state.openPageIds,
+        activePageId: state.activePageId,
+        inactivePages: state.inactivePages,
+      }),
+      // 예전에 저장된 데이터에는 parentId(하위 페이지)와 openPageIds(탭 목록)가 없다 — 그때는
+      // 페이지가 전부 최상위였고 전부 탭으로 열려 있었으므로, 그 모양 그대로 채워서 불러온다.
+      merge: (persisted, current) => {
+        const saved = (persisted ?? {}) as Partial<RoadmapStore>;
+        const merged = { ...current, ...saved };
+        const pageIds = new Set(merged.pages.map((page) => page.id));
+        const pages = merged.pages.map((page) => ({
+          ...page,
+          parentId:
+            page.parentId && pageIds.has(page.parentId) ? page.parentId : null,
+        }));
+        const openPageIds = (saved.openPageIds ?? pages.map((page) => page.id)).filter(
+          (id) => pageIds.has(id),
+        );
+        if (!openPageIds.includes(merged.activePageId))
+          openPageIds.push(merged.activePageId);
+        return { ...merged, pages, openPageIds };
+      },
     },
   ),
 );

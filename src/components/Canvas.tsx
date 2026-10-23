@@ -172,8 +172,6 @@ function measureTextWidth(
 
 const GOO_FILTER_ID = 'roadmap-goo';
 const GRID_DOT_PATTERN_ID = 'roadmap-grid-dots';
-/** 숨은 노드 개수 배지 색 — 꾸밈 없이 이 단색 하나로 통일. */
-const HIDDEN_BADGE_COLOR = '#8b7bff';
 /** 배경 점 그리드 한 칸의 월드 좌표계 크기(px). */
 const GRID_SIZE = 24;
 /**
@@ -998,8 +996,11 @@ export function Canvas() {
   /**
    * 툴바의 "모두 접기": 각 루트별로 흡수 애니메이션을 순서대로 재생 — 애니메이션 자체는
    * collectDescendantsWithDepth가 이미 몇 단계든 한 번에 캐스케이드로 처리해주므로 루트 단위로만
-   * 실행하면 충분함. 화면에 보이는 전환이 전부 끝난 뒤에 한 번에 모든 노드의 collapsed를
-   * true로 맞춰서(감춰진 손자 노드까지) 되돌리기 한 단계로 남긴다.
+   * 실행하면 충분함. 루트 하나의 애니메이션이 끝나면 그 루트는 그 자리에서 바로 collapsed로
+   * 바꿔둔다 — 맨 끝에 한꺼번에 바꾸면, 먼저 접힌 루트가 다음 루트 차례가 되는 순간 아직
+   * collapsed가 아니라서 다시 펼쳐져 보였다가 마지막에야 접히게 된다. 전부 끝난 뒤에는 감춰진
+   * 손자 노드까지 collapsed로 맞춘다. 단계마다 store를 직접 바꾸므로 시작 전에 checkpoint 한
+   * 번으로 전체를 되돌리기 한 단계에 묶는다.
    */
   function runCollapseAll() {
     const targets = rootIds.filter((id) => {
@@ -1010,12 +1011,16 @@ export function Canvas() {
       setAllCollapsed(true);
       return;
     }
+    checkpoint();
     function step(i: number) {
       if (i >= targets.length) {
-        setAllCollapsed(true);
+        setAllCollapsed(true, { history: false });
         return;
       }
-      startMergeTransition(targets[i], 'collapsing', () => step(i + 1));
+      startMergeTransition(targets[i], 'collapsing', () => {
+        setNodeCollapsed(targets[i], true);
+        step(i + 1);
+      });
     }
     step(0);
   }
@@ -1848,18 +1853,18 @@ export function Canvas() {
                       transform={`translate(${radius * 0.7}, ${-radius * 0.7})`}
                       pointerEvents="none"
                     >
-                      <circle
-                        r={8.5}
-                        fill={HIDDEN_BADGE_COLOR}
-                        stroke={CANVAS_BACKGROUND_COLOR}
-                        strokeWidth={1}
-                      />
+                      {/* 배경 원 없이 숫자만 — 노드 위에 걸쳐도 읽히도록 글자에 캔버스 배경색
+                          테두리를 두르고, 테두리가 글자 획을 덮지 않게 채움보다 먼저 그린다. */}
                       <text
                         textAnchor="middle"
                         dominantBaseline="central"
-                        fontSize={9}
-                        fontWeight={700}
+                        fontSize={11}
+                        fontWeight={800}
                         fill="#ffffff"
+                        stroke={CANVAS_BACKGROUND_COLOR}
+                        strokeWidth={3}
+                        strokeLinejoin="round"
+                        paintOrder="stroke"
                       >
                         {hiddenCount}
                       </text>

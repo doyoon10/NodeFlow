@@ -1,206 +1,180 @@
-import { useState } from 'react';
-import {
-  IconSearch,
-  IconFilePlus,
-  IconFolderPlus,
-  IconCollapseAll,
-  IconExpandAll,
-  IconTreeDisclosure,
-  IconFileText,
-  IconGraph,
-  IconBrain,
-  IconSettings,
-  IconRailDoc,
-  IconRailGraph,
-  IconRailBrain,
-} from './icons';
+import { Fragment, useMemo, useState } from 'react';
+import { IconCollapseAll, IconExpandAll, IconTreeDisclosure, IconGraph, IconPlus, IconX } from './icons';
+import { InlineRenameInput } from './InlineRenameInput';
+import { SIDEBAR_WIDTH } from '../constants';
+import { useRoadmapStore, type RoadmapPage } from '../store/roadmapStore';
 
-type TreeItemType = 'folder' | 'file' | 'roadmap' | 'brainstorm';
+/** 노션처럼 페이지를 트리로 나열하는 사이드바 — 페이지 안에 하위 페이지를 계속 만들 수 있다. */
+/** 하위 페이지가 한 단계 깊어질 때마다 들여쓰는 폭(px). */
+const INDENT_STEP = 18;
 
-interface TreeNode {
-  id: string;
-  label: string;
-  type: TreeItemType;
-  children?: TreeNode[];
-}
+export function Sidebar() {
+  const pages = useRoadmapStore((s) => s.pages);
+  const activePageId = useRoadmapStore((s) => s.activePageId);
+  const addPage = useRoadmapStore((s) => s.addPage);
+  const openPage = useRoadmapStore((s) => s.openPage);
+  const renamePage = useRoadmapStore((s) => s.renamePage);
+  const deletePage = useRoadmapStore((s) => s.deletePage);
+  /** 하위 페이지를 접어둔 페이지 id — 기본은 전부 펼친 상태. */
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
+  /** 더블클릭해서 이름을 고치는 중인 페이지. */
+  const [editingId, setEditingId] = useState<string | null>(null);
 
-const TREE: TreeNode[] = [
-  {
-    id: 'project',
-    label: '프로젝트',
-    type: 'folder',
-    children: [
-      { id: 'imt', label: 'IMT', type: 'file' },
-      { id: 'toca', label: 'Toca', type: 'file' },
-    ],
-  },
-  {
-    id: 'roadmap-folder',
-    label: '로드맵',
-    type: 'folder',
-    children: [
-      { id: 'plan', label: '계획', type: 'folder', children: [] },
-      { id: 'dev-roadmap', label: '개발 로드맵', type: 'roadmap' },
-      { id: 'brainstorm-1', label: '브레인 스토밍', type: 'brainstorm' },
-    ],
-  },
-  {
-    id: 'idea',
-    label: '아이디어',
-    type: 'folder',
-    children: [
-      {
-        id: 'archive',
-        label: '보관함',
-        type: 'folder',
-        children: [{ id: 'brainstorm-2', label: '브레인 스토밍', type: 'brainstorm' }],
-      },
-      { id: 'imt-2', label: 'IMT', type: 'file' },
-    ],
-  },
-];
+  const childrenByParent = useMemo(() => {
+    const map = new Map<string | null, RoadmapPage[]>();
+    for (const page of pages) {
+      const siblings = map.get(page.parentId);
+      if (siblings) siblings.push(page);
+      else map.set(page.parentId, [page]);
+    }
+    return map;
+  }, [pages]);
 
-const DEFAULT_EXPANDED = new Set(['project', 'roadmap-folder', 'idea', 'archive']);
-/** 지금은 탭에 열려있는 로드맵 하나뿐이라 항상 이 항목만 활성 표시. */
-const ACTIVE_ITEM_ID = 'dev-roadmap';
+  const parentIds = pages.filter((page) => childrenByParent.has(page.id)).map((page) => page.id);
+  const allCollapsed = parentIds.every((id) => collapsedIds.has(id));
 
-function collectFolderIds(nodes: TreeNode[]): string[] {
-  const ids: string[] = [];
-  for (const node of nodes) {
-    if (node.type !== 'folder') continue;
-    ids.push(node.id);
-    if (node.children) ids.push(...collectFolderIds(node.children));
-  }
-  return ids;
-}
-
-const ALL_FOLDER_IDS = collectFolderIds(TREE);
-
-function iconForType(type: TreeItemType) {
-  switch (type) {
-    case 'roadmap':
-      return <IconGraph className="tree-item-icon" />;
-    case 'brainstorm':
-      return <IconBrain className="tree-item-icon" />;
-    default:
-      return <IconFileText className="tree-item-icon" />;
-  }
-}
-
-function TreeItem({
-  node,
-  depth,
-  expanded,
-  onToggle,
-}: {
-  node: TreeNode;
-  depth: number;
-  expanded: Set<string>;
-  onToggle: (id: string) => void;
-}) {
-  const isFolder = node.type === 'folder';
-  const isOpen = expanded.has(node.id);
-
-  return (
-    <>
-      <div
-        className={`tree-row${node.id === ACTIVE_ITEM_ID ? ' tree-row-active' : ''}`}
-        style={{ paddingLeft: 10 + depth * 16 }}
-        onClick={() => isFolder && onToggle(node.id)}
-      >
-        {isFolder ? (
-          <span className="tree-chevron">
-            <IconTreeDisclosure isOpen={isOpen} />
-          </span>
-        ) : (
-          <span className="tree-chevron" />
-        )}
-        <span className="tree-label">{node.label}</span>
-        {!isFolder && iconForType(node.type)}
-      </div>
-      {isFolder && isOpen && node.children && node.children.length > 0 && (
-        <div
-          className="tree-children"
-          style={{ ['--guide-left' as string]: `${28 + depth * 16}px` }}
-        >
-          {node.children.map((child) => (
-            <TreeItem key={child.id} node={child} depth={depth + 1} expanded={expanded} onToggle={onToggle} />
-          ))}
-        </div>
-      )}
-    </>
-  );
-}
-
-interface SidebarProps {
-  panelOpen: boolean;
-}
-
-export function Sidebar({ panelOpen }: SidebarProps) {
-  const [expanded, setExpanded] = useState(DEFAULT_EXPANDED);
-
-  function handleToggle(id: string) {
-    setExpanded((prev) => {
+  function setCollapsed(id: string, collapsed: boolean) {
+    setCollapsedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (collapsed) next.add(id);
+      else next.delete(id);
       return next;
     });
   }
 
-  const allExpanded = expanded.size >= ALL_FOLDER_IDS.length;
+  function handleAddChild(parentId: string) {
+    // 접어둔 페이지에 추가하면 새 페이지가 안 보이므로 먼저 펼친다.
+    setCollapsed(parentId, false);
+    addPage(parentId);
+  }
 
-  function handleToggleAll() {
-    setExpanded(allExpanded ? new Set() : new Set(ALL_FOLDER_IDS));
+  // 삭제는 되돌릴 수 없으므로, 하위 페이지나 노드가 딸려서 같이 사라질 때는 한 번 물어본다.
+  function handleDelete(page: RoadmapPage) {
+    const state = useRoadmapStore.getState();
+    let subPageCount = -1;
+    let nodeCount = 0;
+    const pending = [page.id];
+    while (pending.length > 0) {
+      const id = pending.pop()!;
+      subPageCount += 1;
+      const nodes = id === state.activePageId ? state.nodes : state.inactivePages[id]?.nodes;
+      if (nodes) nodeCount += Object.keys(nodes).length;
+      for (const child of childrenByParent.get(id) ?? []) pending.push(child.id);
+    }
+    const extras = [
+      subPageCount > 0 ? `하위 페이지 ${subPageCount}개` : null,
+      nodeCount > 0 ? `노드 ${nodeCount}개` : null,
+    ].filter((part) => part !== null);
+    if (
+      extras.length > 0 &&
+      !window.confirm(
+        `"${page.title}" 페이지를 삭제하면 ${extras.join('와 ')}도 함께 사라지고 되돌릴 수 없습니다. 삭제할까요?`,
+      )
+    )
+      return;
+    deletePage(page.id);
+  }
+
+  function renderRows(parentId: string | null, depth: number) {
+    return (childrenByParent.get(parentId) ?? []).map((page) => {
+      const hasChildren = childrenByParent.has(page.id);
+      const isOpen = hasChildren && !collapsedIds.has(page.id);
+      return (
+        <Fragment key={page.id}>
+          <div
+            className={`tree-row${page.id === activePageId ? ' tree-row-active' : ''}`}
+            style={{ paddingLeft: 10 + depth * INDENT_STEP }}
+            title={page.title}
+            onClick={() => openPage(page.id)}
+            onDoubleClick={() => setEditingId(page.id)}
+          >
+            <span
+              className="tree-chevron"
+              onClick={(e) => {
+                if (!hasChildren) return;
+                e.stopPropagation();
+                setCollapsed(page.id, isOpen);
+              }}
+              // 접기/펴기를 빠르게 두 번 눌러도 이름 편집으로 넘어가지 않게 한다.
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              {hasChildren && <IconTreeDisclosure isOpen={isOpen} />}
+            </span>
+            <IconGraph size={15} className="tree-item-icon" />
+            {editingId === page.id ? (
+              <InlineRenameInput
+                className="tree-label-input"
+                initialValue={page.title}
+                onCommit={(value) => {
+                  renamePage(page.id, value);
+                  setEditingId(null);
+                }}
+                onCancel={() => setEditingId(null)}
+              />
+            ) : (
+              <span className="tree-label">{page.title}</span>
+            )}
+            <span className="page-row-actions" onDoubleClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="page-row-action"
+                title="하위 페이지 추가"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleAddChild(page.id);
+                }}
+              >
+                <IconPlus size={12} />
+              </button>
+              <button
+                type="button"
+                className="page-row-action"
+                title="페이지 삭제"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleDelete(page);
+                }}
+              >
+                <IconX size={9} />
+              </button>
+            </span>
+          </div>
+          {isOpen && (
+            <div className="tree-children" style={{ ['--guide-left' as string]: `${28 + depth * INDENT_STEP}px` }}>
+              {renderRows(page.id, depth + 1)}
+            </div>
+          )}
+        </Fragment>
+      );
+    });
   }
 
   return (
-    <aside className={`sidebar${panelOpen ? '' : ' sidebar-rail-only'}`}>
-      <div className="sidebar-rail">
-        <button type="button" className="icon-button" title="파일">
-          <IconRailDoc size={17} />
-        </button>
-        <button type="button" className="icon-button" title="로드맵">
-          <IconRailGraph size={19} />
-        </button>
-        <button type="button" className="icon-button" title="브레인 스토밍">
-          <IconRailBrain size={17} />
-        </button>
-        <button type="button" className="icon-button sidebar-rail-settings" title="설정">
-          <IconSettings size={16} />
-        </button>
+    <aside className="sidebar" style={{ width: SIDEBAR_WIDTH }}>
+      <div className="sidebar-toolbar">
+        <span className="sidebar-title">페이지</span>
+        <div className="sidebar-toolbar-spacer" />
+        {parentIds.length > 0 && (
+          <button
+            type="button"
+            className="icon-button"
+            onClick={() => setCollapsedIds(allCollapsed ? new Set() : new Set(parentIds))}
+            title={allCollapsed ? '모두 펴기' : '모두 접기'}
+          >
+            {allCollapsed ? <IconExpandAll /> : <IconCollapseAll />}
+          </button>
+        )}
       </div>
 
-      {panelOpen && (
-        <div className="sidebar-panel">
-          <div className="sidebar-toolbar">
-            <button type="button" className="icon-button" title="검색">
-              <IconSearch />
-            </button>
-            <div className="sidebar-toolbar-spacer" />
-            <button type="button" className="icon-button" title="새 파일">
-              <IconFilePlus />
-            </button>
-            <button type="button" className="icon-button" title="새 폴더">
-              <IconFolderPlus />
-            </button>
-            <button
-              type="button"
-              className="icon-button"
-              onClick={handleToggleAll}
-              title={allExpanded ? '모두 접기' : '모두 펴기'}
-            >
-              {allExpanded ? <IconCollapseAll /> : <IconExpandAll />}
-            </button>
-          </div>
-
-          <div className="sidebar-tree">
-            {TREE.map((node) => (
-              <TreeItem key={node.id} node={node} depth={0} expanded={expanded} onToggle={handleToggle} />
-            ))}
-          </div>
-        </div>
-      )}
+      <div className="sidebar-tree">
+        {renderRows(null, 0)}
+        <button type="button" className="tree-row page-add-row" onClick={() => addPage()}>
+          <span className="tree-chevron">
+            <IconPlus size={12} />
+          </span>
+          <span className="tree-label">새 페이지</span>
+        </button>
+      </div>
     </aside>
   );
 }

@@ -21,7 +21,8 @@ No test runner is configured in this repo.
 
 ### State: three Zustand stores, no React Context
 
-- **`src/store/roadmapStore.ts`** — the node graph itself: `nodes: Record<id, RoadmapNode>` + `rootIds`. Persisted to `localStorage` under `ripple-roadmap` (only `nodes`/`rootIds` via `partialize`). Owns undo/redo as an explicit `past`/`future` snapshot stack.
+- **`src/store/roadmapStore.ts`** — the node graph itself: `nodes: Record<id, RoadmapNode>` + `rootIds`. Persisted to `localStorage` under `ripple-roadmap` (`nodes`/`rootIds` plus the page fields below, via `partialize`). Owns undo/redo as an explicit `past`/`future` snapshot stack.
+  - Pages live here too: `pages` (every page, a tree via `parentId`, listed in `Sidebar.tsx`), `openPageIds` (the subset open as title-bar tabs) and `activePageId`. `nodes`/`rootIds`/`past`/`future` always belong to the active page, so nothing outside the store needs to know about pages; `addPage`/`openPage`/`closeTab`/`deletePage` move the outgoing page's data into `inactivePages` (persisted) and its undo stack + pan/zoom into `pageSessions` (in-memory only). Closing a tab keeps the page; only `deletePage` (sidebar) removes it, along with its sub-pages. `App.tsx` renders `<Canvas key={activePageId} />` so per-page UI state resets on switch.
 - **`src/store/settingsStore.ts`** — UI/behavior toggles (edge visibility, arrangement mode, connect mode, `rigidDragFormation`, size scales). Persisted whole under `ripple-settings`.
 - **`src/store/viewportStore.ts`** — pan/zoom plus a `pendingCommand` mailbox (`ViewportCommand` union: `zoom-in` | `zoom-out` | `reset` | `center-root` | `collapse-all` | `expand-all`). Toolbar buttons call `requestCommand(...)`; `Canvas.tsx` has a `useEffect` that watches `pendingCommand`, runs the effect, then calls `clearCommand()`. This is how the toolbar (outside the SVG) triggers imperative canvas behavior (like animations) without prop drilling.
 
